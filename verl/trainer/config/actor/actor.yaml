@@ -60,6 +60,13 @@ policy_loss:
   # Loss function mode: vanilla / clip-cov / kl-cov /gpg from https://arxiv.org/abs/2505.22617
   loss_mode: "vanilla"
 
+  # Independent token DPPO thresholds and detached importance cap.
+  dppo_delta_tv: 0.20
+
+  dppo_delta_kl: 0.05
+
+  dppo_importance_cap: 5.0
+
   # Ratio of tokens to be clipped for clip-cov loss
   clip_cov_ratio: 0.0002
 
@@ -284,10 +291,17 @@ eu_derpo:
   release_actor_cuda_cache_before_rollout_wakeup: false
   offload_optimizer_copy_params_for_rollout: false
   route_attribution: false
+  utility_execution_mode: legacy
   step_e_implementation: actual_f_router_only
   hidden_source: actual_f
   support_source: actual_f
   cache_backend: cpu_pageable
+  cache_ram_node_bytes: 0
+  cache_io_batch_mib: 4
+  cache_ram_soft_fraction: null
+  cache_pressure_evict_mib: 64
+  cache_root: null
+  cache_attempt_id: null
   staging_mib: 64
   natural_topk_step_e: false
   full_aux_forward: false
@@ -304,6 +318,7 @@ eu_derpo:
     divergence_type: binary_tv
     delta_e: null
     diagnostics_only: false
+    importance_cap: 5.0
     log_quantiles: [0.5, 0.75, 0.9, 0.95, 0.99]
 
   routing_utility:

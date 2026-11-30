@@ -688,6 +688,13 @@ class RayPPOTrainer:
                 "seed": self.config.data.get("seed", None),
                 "evaluation_timestamp": datetime.now(timezone.utc).isoformat(),
             }
+            if (self.config.actor_rollout_ref.actor.get("policy_loss", {}).get("loss_mode", "vanilla") in {"dppo_tv", "dppo_kl"}
+                or (self.config.actor_rollout_ref.actor.eu_derpo.enabled
+                    and self.config.actor_rollout_ref.actor.eu_derpo.version in {"1.8", "1.8.2", "1.8.3"})):
+                from verl.trainer.ppo.dppo import aime32_metrics
+                eval_metrics = aime32_metrics(sample_uids, accuracy_values)
+                record.update(eval_metrics)
+                metrics.update({"val-aime24/"+k:v for k,v in eval_metrics.items()})
             append_aime_history(history.path, record)
             metrics.update({
                 "val-aime24/correct": correct,
@@ -988,7 +995,7 @@ class RayPPOTrainer:
         dataloader_state_dict = self.train_dataloader.state_dict()
         if (
             self.config.actor_rollout_ref.actor.eu_derpo.enabled
-            and self.config.actor_rollout_ref.actor.eu_derpo.version == "1.7"
+            and self.config.actor_rollout_ref.actor.eu_derpo.version in {"1.7", "1.8", "1.8.2", "1.8.3"}
         ):
             dataloader_state_dict["eu_derpo_raw_data_epoch"] = self.raw_data_epoch
         torch.save(dataloader_state_dict, dataloader_local_path)
@@ -1073,12 +1080,20 @@ class RayPPOTrainer:
         # load dataloader,
         # TODO: from remote not implemented yet
         dataloader_local_path = os.path.join(global_step_folder, "data.pt")
+        require_ds_cursor = (
+            self.config.trainer.resume_mode == "resume_path"
+            and self.config.actor_rollout_ref.actor.eu_derpo.enabled
+            and self.config.actor_rollout_ref.actor.eu_derpo.version == "1.8.3"
+        )
         if os.path.exists(dataloader_local_path):
             dataloader_state_dict = torch.load(dataloader_local_path, weights_only=False)
             if (
                 self.config.actor_rollout_ref.actor.eu_derpo.enabled
-                and self.config.actor_rollout_ref.actor.eu_derpo.version == "1.7"
+                and self.config.actor_rollout_ref.actor.eu_derpo.version in {"1.7", "1.8", "1.8.2", "1.8.3"}
             ):
+                if require_ds_cursor and ("eu_derpo_raw_data_epoch" not in dataloader_state_dict
+                                          or len(dataloader_state_dict) < 2):
+                    raise ValueError("V1.8.3 resume requires saved raw epoch and StatefulDataLoader state")
                 self.raw_data_epoch = dataloader_state_dict.pop("eu_derpo_raw_data_epoch", 0)
                 self._raw_dataloader_resumed = True
             self.train_dataloader.load_state_dict(dataloader_state_dict)
@@ -1086,6 +1101,8 @@ class RayPPOTrainer:
                 print("R3_RESTORE TRAIN_DATA_ORDER_RESTORE=PASS EXACT_TRAJECTORY_CONTINUITY=NOT_PROVEN "
                       "DRIVER_AND_ROLLOUT_RNG_RESTORE=UNKNOWN")
         else:
+            if require_ds_cursor:
+                raise FileNotFoundError(dataloader_local_path)
             print(f"Warning: No dataloader state found at {dataloader_local_path}, will start from scratch")
 
     def _start_profiling(self, do_profile: bool) -> None:
@@ -1304,6 +1321,11 @@ class RayPPOTrainer:
             actor_output["perf/mfu/actor"] = actor_output.pop("actor/mfu")
             actor_output = DataProto.from_single_dict(data={}, meta_info={"metrics": actor_output})
         else:
+            eu_config = self.config.actor_rollout_ref.actor.eu_derpo
+            if eu_config.enabled and eu_config.version == "1.8.3":
+                # Full accepted optimizer batch, before Ray partitions/replicates responses.
+                batch.meta_info["v183_global_tokens"] = int(batch.batch["response_mask"].bool().sum())
+                batch.meta_info["v183_global_responses"] = len(batch)
             actor_output = self.actor_rollout_wg.update_actor(batch)
 
         return actor_output
@@ -1406,7 +1428,7 @@ class RayPPOTrainer:
         filter_groups = self.config.algorithm.get("filter_groups", None)
         no_old_recompute = (
             self.config.actor_rollout_ref.actor.eu_derpo.enabled
-            and self.config.actor_rollout_ref.actor.eu_derpo.version == "1.7"
+            and self.config.actor_rollout_ref.actor.eu_derpo.version in {"1.7", "1.8", "1.8.2", "1.8.3"}
         )
         dynamic_sampling = no_old_recompute and filter_groups is not None and filter_groups.get("enable", False)
         logical_timing = {}
@@ -1585,6 +1607,26 @@ class RayPPOTrainer:
                     rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
                     bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
                     actor_config = self.config.actor_rollout_ref.actor
+                    if actor_config.get("policy_loss", {}).get("loss_mode", "vanilla") in {"dppo_tv", "dppo_kl"}:
+                        rollout = self.config.actor_rollout_ref.rollout
+                        if (rollout.temperature, rollout.top_p, rollout.top_k, rollout.do_sample) != (1.0, 1.0, -1, True):
+                            raise ValueError("DPPO requires temperature=1/top_p=1/top_k=-1 sampled training behavior")
+                        if "rollout_log_probs" not in batch.batch:
+                            raise ValueError("DPPO missing real rollout behavior logprobs")
+                        if bypass_recomputing_logprobs or actor_config.eu_derpo.enabled:
+                            raise ValueError("DPPO uses its independent loss with old recompute retained for TIM")
+                        if (actor_config.router_replay.mode != "disabled"
+                            or actor_config.megatron.router_replay.mode != "disabled"
+                            or rollout.enable_rollout_routing_replay
+                            or actor_config.router_shift_weighting.enabled
+                            or actor_config.router_shift_diagnostics.enabled
+                            or actor_config.entropy_coeff != 0 or actor_config.use_kl_loss
+                            or self.config.algorithm.use_kl_in_reward
+                            or self.config.algorithm.norm_adv_by_std_in_grpo
+                            or self.config.algorithm.get("filter_groups", {}).get("enable", False)
+                            or (rollout_corr_config and (rollout_corr_config.rollout_is is not None
+                                                        or rollout_corr_config.rollout_rs is not None))):
+                            raise ValueError("DPPO forbids replay, extra objectives, DS, or rollout correction")
                     if actor_config.eu_derpo.enabled:
                         if self.config.algorithm.use_kl_in_reward:
                             raise ValueError("EU-DERPO V1.2 forbids KL in task reward")
@@ -1839,6 +1881,13 @@ class RayPPOTrainer:
                 )
                 # collect metrics
                 metrics.update(compute_data_metrics(batch=batch, use_critic=self.use_critic))
+                if (self.config.actor_rollout_ref.actor.get("policy_loss", {}).get("loss_mode", "vanilla") in {"dppo_tv", "dppo_kl"}
+                or (self.config.actor_rollout_ref.actor.eu_derpo.enabled
+                    and self.config.actor_rollout_ref.actor.eu_derpo.version in {"1.8", "1.8.2", "1.8.3"})):
+                    lengths = batch.batch["response_mask"].sum(-1).float()
+                    metrics["response_length/p95"] = torch.quantile(lengths, .95).item()
+                    metrics["perf/generation_tokens_per_second"] = lengths.sum().item() / max(timing_raw["gen"], 1e-9)
+
                 # GDPO per-component reward metrics
                 gdpo_reward_keys = self.config.algorithm.get("gdpo_reward_keys", None)
                 if gdpo_reward_keys and self.config.algorithm.adv_estimator in ("gdpo", AdvantageEstimator.GDPO):

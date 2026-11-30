@@ -58,6 +58,7 @@ class ExpertClusterDPPOConfig(BaseConfig):
     divergence_type: str = "binary_tv"
     delta_e: Optional[float] = None
     diagnostics_only: bool = False
+    importance_cap: float = 5.0
     log_quantiles: tuple[float, ...] = (0.5, 0.75, 0.9, 0.95, 0.99)
 
 
@@ -90,10 +91,17 @@ class EUDERPOConfig(BaseConfig):
     release_actor_cuda_cache_before_rollout_wakeup: bool = False
     offload_optimizer_copy_params_for_rollout: bool = False
     route_attribution: bool = False
+    utility_execution_mode: str = "legacy"
     step_e_implementation: str = "actual_f_router_only"
     hidden_source: str = "actual_f"
     support_source: str = "actual_f"
     cache_backend: str = "cpu_pageable"
+    cache_ram_node_bytes: int = 0
+    cache_io_batch_mib: int = 4
+    cache_ram_soft_fraction: Optional[float] = None
+    cache_pressure_evict_mib: int = 64
+    cache_root: Optional[str] = None
+    cache_attempt_id: Optional[str] = None
     staging_mib: int = 64
     natural_topk_step_e: bool = False
     full_aux_forward: bool = False
@@ -105,7 +113,13 @@ class EUDERPOConfig(BaseConfig):
     def __post_init__(self):
         if not self.enabled:
             return
-        if self.version not in {"1.2.1", "1.3", "1.4", "1.6", "1.7"}:
+        if self.utility_execution_mode not in {"legacy", "streaming_diagnostic"}:
+            raise ValueError("Unknown EU-DERPO utility_execution_mode")
+        if self.utility_execution_mode == "streaming_diagnostic" and (
+            self.version != "1.8.3" or self.routing_utility.lambda_u != 0.0
+        ):
+            raise ValueError("Streaming Utility requires V1.8.3 and lambda_u=0")
+        if self.version not in {"1.2.1", "1.3", "1.4", "1.6", "1.7", "1.8", "1.8.2", "1.8.3"}:
             raise ValueError("EU-DERPO production implementation requires version 1.2.1, 1.3, 1.4, 1.6, or 1.7")
         if self.current_route_mode != "natural":
             raise ValueError("EU-DERPO current route mode must remain natural")
@@ -115,15 +129,35 @@ class EUDERPOConfig(BaseConfig):
             self.step_e_implementation,
             self.hidden_source,
             self.support_source,
-            self.cache_backend,
             self.staging_mib,
             self.natural_topk_step_e,
             self.full_aux_forward,
         )
         if step_e_contract != (
-            "actual_f_router_only", "actual_f", "actual_f", "cpu_pageable", 64, False, False
+            "actual_f_router_only", "actual_f", "actual_f", 64, False, False
         ):
             raise ValueError("EU-DERPO V1.2.1 Step E contract is frozen to actual-F Router-only replay")
+        if self.cache_backend != "cpu_pageable" and not (
+            self.version == "1.8.3" and self.cache_backend in {"nfs_direct", "ram_nfs_hybrid"}
+            and (self.utility_execution_mode == "streaming_diagnostic" or (self.cache_root and self.cache_attempt_id))
+        ):
+            raise ValueError("File-backed cache requires V1.8.3, cache_root and a unique cache_attempt_id")
+        if self.cache_backend == "ram_nfs_hybrid" and (
+            type(self.cache_ram_node_bytes) is not int or self.cache_ram_node_bytes < 0
+        ):
+            raise ValueError("cache_ram_node_bytes must be a nonnegative integer")
+        if type(self.cache_io_batch_mib) is not int or self.cache_io_batch_mib not in (4, 16, 64):
+            raise ValueError("cache_io_batch_mib must be one of 4, 16, 64")
+        if self.cache_ram_soft_fraction is not None and (
+            isinstance(self.cache_ram_soft_fraction, bool) or not 0 < self.cache_ram_soft_fraction < 1
+        ):
+            raise ValueError("cache_ram_soft_fraction must be between zero and one")
+        if type(self.cache_pressure_evict_mib) is not int or not 4 <= self.cache_pressure_evict_mib <= 64:
+            raise ValueError("cache_pressure_evict_mib must be an integer in [4, 64]")
+        if self.cache_io_batch_mib != 4 and (
+            self.version != "1.8.3" or self.cache_backend not in {"nfs_direct", "ram_nfs_hybrid"}
+        ):
+            raise ValueError("Larger I/O batches require a V1.8.3 file-backed cache")
         if not self.behavior_expert_is.enabled or not self.expert_cluster_dppo.enabled or not self.routing_utility.enabled:
             raise ValueError("EU-DERPO requires behavior ExpertIS, Expert-cluster DPPO, and Routing Utility")
         expected_source = "aligned_old" if self.version == "1.3" else "rollout"
@@ -138,10 +172,15 @@ class EUDERPOConfig(BaseConfig):
             raise ValueError("EU-DERPO delta_e must be in (0, 1)")
         if any(not 0 <= quantile <= 1 for quantile in dppo.log_quantiles):
             raise ValueError("EU-DERPO diagnostic quantiles must be in [0, 1]")
+        if self.version in {"1.8", "1.8.2", "1.8.3"} and dppo.importance_cap != 5.0:
+            raise ValueError("V1.8 freezes token importance_cap=5")
         utility = self.routing_utility
-        if utility.lambda_u is None or utility.lambda_u <= 0:
+        if self.version in {"1.7", "1.8", "1.8.2", "1.8.3"}:
+            if utility.lambda_u is None or not 0 <= utility.lambda_u < float("inf"):
+                raise ValueError("EU-DERPO V1.7 requires explicit finite nonnegative lambda_u")
+        elif utility.lambda_u is None or utility.lambda_u <= 0:
             raise ValueError("EU-DERPO requires explicit positive lambda_u")
-        if self.version in {"1.3", "1.4", "1.6", "1.7"}:
+        if self.version in {"1.3", "1.4", "1.6", "1.7", "1.8", "1.8.2", "1.8.3"}:
             if dppo.diagnostics_only or not utility.diagnostics:
                 raise ValueError("EU-DERPO V1.3/V1.4/V1.6 require the live DPPO mask and mandatory diagnostics")
         if self.version == "1.3" and (dppo.delta_e != 0.02 or utility.lambda_u != 0.10):
@@ -149,7 +188,7 @@ class EUDERPOConfig(BaseConfig):
         if utility.min_group_size < 2 or utility.eps_u <= 0 or utility.min_std < 0:
             raise ValueError("invalid Routing Utility normalization configuration")
         mctr = self.mctr
-        if self.version in {"1.6", "1.7"}:
+        if self.version in {"1.6", "1.7", "1.8", "1.8.2", "1.8.3"}:
             values = (mctr.beta, mctr.delta_min, mctr.delta_max, dppo.delta_e)
             if not mctr.enabled or any(value is None for value in values):
                 raise ValueError("EU-DERPO V1.6 requires explicit MCTR beta, bounds, and delta_0")
@@ -226,6 +265,9 @@ class PolicyLossConfig(BaseConfig):
     """
 
     loss_mode: str = "vanilla"
+    dppo_delta_tv: float = 0.20
+    dppo_delta_kl: float = 0.05
+    dppo_importance_cap: float = 5.0
     clip_cov_ratio: float = 0.0002
     clip_cov_lb: float = 1.0
     clip_cov_ub: float = 5.0

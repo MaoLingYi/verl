@@ -15,12 +15,9 @@
 The main entry point to run the PPO algorithm
 """
 
-import ctypes
 import datetime
-import gc
 import logging
 import os
-import sys
 import time
 
 import psutil
@@ -82,6 +79,7 @@ from verl.utils.r3_host_memory import host_phase
 from verl.utils.memory_utils import log_r3_cuda_phase
 from verl.utils.memory_utils import (
     aggressive_empty_cache,
+    best_effort_release_host_allocator as _best_effort_release_host_allocator_after_copy_param_restore,
     estimate_hdo_memory,
     estimate_optimizer_phase_offload_memory,
     log_eu_derpo_memory,
@@ -109,21 +107,6 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 _GIB = 1024**3
 _RESUME_MAX_HOST_MEMORY_PERCENT = 80.0
 _RESUME_MIN_HOST_AVAILABLE_BYTES = 200 * _GIB
-
-
-def _best_effort_release_host_allocator_after_copy_param_restore():
-    collected = gc.collect()
-    attempted = sys.platform.startswith("linux")
-    rc = None
-    if attempted:
-        try:
-            malloc_trim = ctypes.CDLL("libc.so.6").malloc_trim
-            malloc_trim.argtypes = [ctypes.c_size_t]
-            malloc_trim.restype = ctypes.c_int
-            rc = int(malloc_trim(0))
-        except (AttributeError, OSError) as error:
-            logger.warning("EU-DERPO malloc_trim unavailable after copy-param restore: %r", error)
-    return {"gc_collected": collected, "malloc_trim_attempted": int(attempted), "malloc_trim_rc": rc}
 
 
 _CHECKPOINT_MIN_CUDA_FREE_BYTES = 16 * _GIB
@@ -786,7 +769,7 @@ class ActorRolloutRefWorker(MegatronWorker, DistProfilerExtension):
             if self.config.actor.eu_derpo.enabled:
                 log_eu_derpo_memory("after_optimizer_construction", self.actor_optimizer)
             if self._is_offload_param:
-                offload_megatron_model_to_cpu(self.actor_module)
+                self._offload_actor_model_for_rollout(self.actor_module)
                 log_gpu_memory_usage("After offload actor params and grad during init", logger=logger)
             if self._is_offload_optimizer:
                 self._offload_actor_optimizer()
@@ -960,7 +943,7 @@ class ActorRolloutRefWorker(MegatronWorker, DistProfilerExtension):
                 extra={"update_weights_elapsed_s": time.perf_counter() - update_weights_started},
             )
         if self._is_offload_param:
-            offload_megatron_model_to_cpu(self.actor.actor_module)
+            self._offload_actor_model_for_rollout(self.actor.actor_module)
         cache_released = self._release_actor_cuda_cache_before_rollout_wakeup()
         if not cache_released:
             aggressive_empty_cache(force_sync=True)
@@ -1011,7 +994,11 @@ class ActorRolloutRefWorker(MegatronWorker, DistProfilerExtension):
             log_gpu_memory_usage("After load actor optimizer during update_actor", logger=logger)
         log_r3_cuda_phase("after_actor_optimizer_onload", self.actor_optimizer, self.actor_module,
                           r3_enabled=self.config.actor.router_replay.mode == "R3")
-        if (eu_enabled or self.config.actor.router_replay.mode == "R3") and self._is_offload_param:
+        if self._is_offload_param and (
+            eu_enabled
+            or self.config.actor.router_replay.mode == "R3"
+            or self.config.actor.policy_loss.loss_mode in {"dppo_tv", "dppo_kl"}
+        ):
             log_eu_derpo_memory(
                 "before_actor_cpu_backing_release", self.actor_optimizer,
                 megatron_model_cpu_data_bytes(self.actor_module),
@@ -1067,6 +1054,10 @@ class ActorRolloutRefWorker(MegatronWorker, DistProfilerExtension):
         metrics["perf/max_memory_allocated_gb"] = get_torch_device().max_memory_allocated() / (1024**3)
         metrics["perf/max_memory_reserved_gb"] = get_torch_device().max_memory_reserved() / (1024**3)
         metrics["perf/cpu_memory_used_gb"] = psutil.virtual_memory().used / (1024**3)
+        if self.config.actor.policy_loss.loss_mode in {"dppo_tv", "dppo_kl"}:
+            metrics["perf/host_rss_gb"] = psutil.Process().memory_info().rss / (1024**3)
+            metrics["perf/host_headroom_gb"] = psutil.virtual_memory().available / (1024**3)
+
         from verl.utils.megatron.optimizer import get_megatron_last_lr
 
         metrics["actor/lr"] = get_megatron_last_lr(self.actor_optimizer)
@@ -1425,6 +1416,12 @@ class ActorRolloutRefWorker(MegatronWorker, DistProfilerExtension):
         )
         return True
 
+    def _offload_actor_model_for_rollout(self, models):
+        eu = self.config.actor.eu_derpo
+        offload_megatron_model_to_cpu(
+            models, reuse_pinned_backing=eu.enabled and eu.version == "1.8.3" and eu.cache_backend == "ram_nfs_hybrid"
+        )
+
     def _finish_actor_update_residency(self, defer_phase_offload, eu_enabled, preserve_hdo=False):
         if defer_phase_offload:
             if self._checkpoint_training_residency_held:
@@ -1459,7 +1456,7 @@ class ActorRolloutRefWorker(MegatronWorker, DistProfilerExtension):
                     extra={"predicted_optimizer_host_increment_gib": predicted_host_increment / _GIB},
                 )
             if self._is_offload_param:
-                offload_megatron_model_to_cpu(self.actor_module)
+                self._offload_actor_model_for_rollout(self.actor_module)
                 log_gpu_memory_usage("After offload actor params and grad during update_actor", logger=logger)
             if eu_enabled:
                 log_eu_derpo_memory(
@@ -1526,7 +1523,7 @@ class ActorRolloutRefWorker(MegatronWorker, DistProfilerExtension):
             log_reoffload("post_ckpt_reoffload_before")
             if self._is_offload_param and not is_megatron_model_offloaded(self.actor_module):
                 try:
-                    offload_megatron_model_to_cpu(self.actor_module)
+                    self._offload_actor_model_for_rollout(self.actor_module)
                 except Exception as error:
                     first_error = error
             log_reoffload("post_ckpt_after_param_offload")
@@ -1721,7 +1718,7 @@ class ActorRolloutRefWorker(MegatronWorker, DistProfilerExtension):
                 RouterReplay.clear_global_router_replay_action()
         # clear kv cache
         if self._is_offload_param:
-            offload_megatron_model_to_cpu(self.actor_module)
+            self._offload_actor_model_for_rollout(self.actor_module)
             log_gpu_memory_usage("After offload actor params and grad during compute_log_prob", logger=logger)
         aggressive_empty_cache(force_sync=True)
         return output
@@ -1738,7 +1735,7 @@ class ActorRolloutRefWorker(MegatronWorker, DistProfilerExtension):
         # No checkpoint to load, just offload the model and optimizer to CPU
         if checkpoint_path is None:
             if self._is_offload_param:
-                offload_megatron_model_to_cpu(self.actor_module)
+                self._offload_actor_model_for_rollout(self.actor_module)
             if self._is_offload_optimizer:
                 self._offload_actor_optimizer()
             log_gpu_memory_usage("After offload actor params and optimizer during load_checkpoint", logger=logger)
@@ -1771,13 +1768,13 @@ class ActorRolloutRefWorker(MegatronWorker, DistProfilerExtension):
             def restore_stage(stage):
                 log_eu_derpo_memory(stage, self.actor_optimizer, megatron_model_cpu_data_bytes(self.actor_module))
                 if stage == "after_model_restore":
-                    offload_megatron_model_to_cpu(self.actor_module)
+                    self._offload_actor_model_for_rollout(self.actor_module)
 
             primary_error = None
             rollout_residency_restored = False
             try:
                 # Keep optimizer tensors cold until all checkpoint payloads have been consumed.
-                offload_megatron_model_to_cpu(self.actor_module)
+                self._offload_actor_model_for_rollout(self.actor_module)
                 self._offload_actor_optimizer()
                 metadata = self.checkpoint_mananager._build_sharded_state_dict_metadata()
                 if _mcore_016_hdo_resume_needs_bootstrap(self.actor_optimizer, metadata, True):
@@ -1814,7 +1811,7 @@ class ActorRolloutRefWorker(MegatronWorker, DistProfilerExtension):
             finally:
                 cleanup_error = None
                 for cleanup in (
-                    lambda: offload_megatron_model_to_cpu(self.actor_module),
+                    lambda: self._offload_actor_model_for_rollout(self.actor_module),
                     lambda: None if rollout_residency_restored else self._offload_actor_optimizer(),
                     lambda: aggressive_empty_cache(force_sync=True),
                     _best_effort_release_host_allocator_after_copy_param_restore,
@@ -1845,7 +1842,7 @@ class ActorRolloutRefWorker(MegatronWorker, DistProfilerExtension):
                 )
                 model_loaded_memory = _log_resume_memory("after_model_load")
             finally:
-                offload_megatron_model_to_cpu(self.actor_module)
+                self._offload_actor_model_for_rollout(self.actor_module)
                 aggressive_empty_cache(force_sync=True)
                 model_offloaded_memory = _log_resume_memory("after_model_offload")
                 if (
@@ -1909,7 +1906,7 @@ class ActorRolloutRefWorker(MegatronWorker, DistProfilerExtension):
             )
         finally:
             if self._is_offload_param:
-                offload_megatron_model_to_cpu(self.actor_module)
+                self._offload_actor_model_for_rollout(self.actor_module)
             if self._is_offload_optimizer:
                 self._offload_actor_optimizer()
 
@@ -1992,7 +1989,7 @@ class ActorRolloutRefWorker(MegatronWorker, DistProfilerExtension):
                 self._release_checkpoint_residency_hold()
             else:
                 if model_loaded:
-                    offload_megatron_model_to_cpu(self.actor_module)
+                    self._offload_actor_model_for_rollout(self.actor_module)
                 if optimizer_loaded:
                     self._offload_actor_optimizer()
                 elif copy_params_were_partial:

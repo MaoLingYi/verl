@@ -163,3 +163,67 @@ def test_two_formats_flow_through_worker_and_group_advantage(dispatch):
         adv, _ = advantage(tensor, mask, ["p"] * 3)
         assert adv[1, 0].sign().item() == expected
         assert not adv[:, 1].any()
+
+
+def test_v183_dapo_shaping_preserves_filter_and_validation_accuracy(dispatch):
+    import numpy as np
+    from omegaconf import OmegaConf
+
+    ns = dict(torch=torch, defaultdict=defaultdict, np=np)
+    run_single = method("verl/experimental/reward_loop/reward_manager/dapo.py", "run_single", ns)
+    advantage = method("verl/trainer/ppo/core_algos.py", "compute_grpo_outcome_advantage", ns)
+    accuracy = method("verl/trainer/ppo/eu_derpo.py", "aime_accuracy_values", ns)
+    source = ROOT / "verl/trainer/ppo/dynamic_sampling.py"
+    exec(compile(source.read_text(encoding="utf-8"), str(source), "exec"), ns)
+    sampler = ns["PromptGroupSampler"](1, 8, "acc", 10, 7167)
+
+    class Batch:
+        def __init__(self, uids, mask, rewards):
+            self.batch = {"response_mask": mask, "rm_scores": rewards}
+            self.non_tensor_batch = {"uid": np.array(uids)}
+            self.meta_info = {}
+
+        def __len__(self):
+            return len(self.non_tensor_batch["uid"])
+
+        def select_idxs(self, ids):
+            return Batch(self.non_tensor_batch["uid"][ids], self.batch["response_mask"][ids],
+                         self.batch["rm_scores"][ids])
+
+    async def score():
+        strings = [r"\boxed{42}", "Answer: 41"]
+        manager = NS(
+            loop=asyncio.get_running_loop(),
+            tokenizer=NS(decode=lambda ids, **_: strings[ids[0]]),
+            reward_router_address=None, is_async_reward_score=False,
+            compute_score=partial(dispatch, math_dapo_version=VERSION),
+            max_resp_len=7167,
+            overlong_buffer_cfg=OmegaConf.create(dict(enable=True, len=4096, penalty_factor=1, log=True)),
+        )
+        results, masks = [], []
+        for i in range(16):
+            length = 7167 if i % 2 == 0 else 1
+            mask = torch.arange(7167) < length
+            tokens = torch.full((7167,), int(i >= 8 and i % 2 == 1))
+            results.append(await run_single(manager, [NS(
+                batch=dict(responses=tokens, attention_mask=mask),
+                non_tensor_batch=dict(data_source="aime24", reward_model={"ground_truth": "42"}),
+            )]))
+            masks.append(mask)
+        return results, torch.stack(masks)
+
+    results, mask = asyncio.run(score())
+    rewards = [item["reward_score"] for item in results]
+    acc = [item["reward_extra_info"]["acc"] for item in results]
+    assert rewards[:2] == [0, 1]
+    assert acc[:8] == [True] * 8
+    assert sum(accuracy({"acc": acc}, rewards)) == 12
+    tensor = torch.zeros_like(mask, dtype=torch.float32)
+    tensor[torch.arange(16), mask.sum(-1) - 1] = torch.tensor(rewards)
+    accepted = sampler.add(Batch(["same"] * 8 + ["mixed"] * 8, mask, tensor), metric_values=acc)
+    assert sampler.rejected_all_one == 1
+    assert accepted.non_tensor_batch["uid"].tolist() == ["mixed"] * 8
+    adv, _ = advantage(accepted.batch["rm_scores"], accepted.batch["response_mask"],
+                       accepted.non_tensor_batch["uid"], norm_adv_by_std_in_grpo=False)
+    torch.testing.assert_close(adv[:, 0], torch.tensor([.5, -.5] * 4))
+    assert not adv[~accepted.batch["response_mask"]].any()

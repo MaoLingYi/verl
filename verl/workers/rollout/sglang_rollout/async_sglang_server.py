@@ -161,7 +161,7 @@ class SGLangHttpServer:
 
     async def launch_server(self, master_address: str = None, master_port: int = None):
         if (
-            self.config.enable_rollout_routing_replay
+            (self.config.enable_rollout_routing_replay or getattr(self.config, "cuda_graph_memory_saver", False))
             and self.config.free_cache_engine
             and self.rollout_mode in (RolloutMode.HYBRID, RolloutMode.COLOCATED)
         ):
@@ -321,7 +321,7 @@ class SGLangHttpServer:
         elif self.rollout_mode == RolloutMode.COLOCATED:
             # Directly call engine to wake up without sync weights.
             tags = ["kv_cache", "weights"]
-            if self.config.enable_rollout_routing_replay:
+            if self.config.enable_rollout_routing_replay or getattr(self.config, "cuda_graph_memory_saver", False):
                 tags.append("cuda_graph")
             obj = ResumeMemoryOccupationReqInput(tags=tags)
             await self.tokenizer_manager.resume_memory_occupation(obj, None)
@@ -338,7 +338,7 @@ class SGLangHttpServer:
 
         if self.rollout_mode in (RolloutMode.HYBRID, RolloutMode.COLOCATED):
             tags = ["kv_cache", "weights"]
-            if self.config.enable_rollout_routing_replay:
+            if self.config.enable_rollout_routing_replay or getattr(self.config, "cuda_graph_memory_saver", False):
                 # SGLang 0.5.9 keeps graph-pool memory in a separate memory-saver region.
                 tags.append("cuda_graph")
             obj = ReleaseMemoryOccupationReqInput(tags=tags)
@@ -391,6 +391,9 @@ class SGLangHttpServer:
         )
         sampling_params["max_new_tokens"] = max_new_tokens
         return_logprob = sampling_params.pop("logprobs", False)
+        if self.config.require_behavior_log_probs:
+            from verl.trainer.ppo.dppo import validate_behavior_sampling
+            validate_behavior_sampling(sampling_params, return_logprob)
 
         request = {
             "rid": request_id,
@@ -415,6 +418,8 @@ class SGLangHttpServer:
             log_probs, token_ids = zip(
                 *[(log_prob, token_ids) for log_prob, token_ids, _ in output_token_logprobs], strict=True
             )
+            if self.config.require_behavior_log_probs and list(token_ids) != list(output["output_ids"]):
+                raise ValueError("SGLang behavior logprobs are not aligned with sampled token IDs")
         else:
             token_ids = output["output_ids"]
             log_probs = None

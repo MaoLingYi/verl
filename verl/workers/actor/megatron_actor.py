@@ -40,6 +40,7 @@ from torch import nn
 
 from verl import DataProto
 from verl.trainer.ppo.core_algos import agg_loss, get_policy_loss_fn, kl_penalty
+from verl.trainer.ppo import eu_derpo_v18, eu_derpo_v182, eu_derpo_v183
 from verl.trainer.ppo.eu_derpo import (
     P95MCTRController,
     audit_optimizer_minibatches,
@@ -53,6 +54,7 @@ from verl.trainer.ppo.eu_derpo import (
 )
 from verl.utils.device import get_device_id, get_torch_device
 from verl.utils.debug.eu_derpo import EUDERPOObserver, clear_eu_derpo_on_error
+from verl.utils.moonlight import is_moonlight
 from verl.utils.megatron.pipeline_parallel import make_batch_generator
 from verl.utils.megatron.router_replay_patch import RouterReplay, RouterReplayAction
 from verl.utils.megatron.router_replay_utils import (
@@ -329,8 +331,17 @@ class MegatronPPOActor(BasePPOActor):
                 diagnostics=self.config.eu_derpo.routing_utility.diagnostics,
                 route_attribution=self.config.eu_derpo.route_attribution,
                 staging_mib=self.config.eu_derpo.staging_mib,
+                cache_backend=self.config.eu_derpo.cache_backend,
+                cache_root=self.config.eu_derpo.cache_root,
+                cache_attempt_id=self.config.eu_derpo.cache_attempt_id,
+                cache_ram_node_bytes=self.config.eu_derpo.cache_ram_node_bytes,
+                cache_io_batch_mib=self.config.eu_derpo.cache_io_batch_mib,
+                cache_ram_soft_fraction=self.config.eu_derpo.cache_ram_soft_fraction,
+                cache_pressure_evict_mib=self.config.eu_derpo.cache_pressure_evict_mib,
+                utility_execution_mode=self.config.eu_derpo.utility_execution_mode,
+                moonlight=is_moonlight(hf_config),
             )
-            if self.config.eu_derpo.version in {"1.6", "1.7"}:
+            if self.config.eu_derpo.version in {"1.6", "1.7", "1.8", "1.8.2", "1.8.3"}:
                 dppo = self.config.eu_derpo.expert_cluster_dppo
                 mctr = self.config.eu_derpo.mctr
                 self.mctr_controller = P95MCTRController(
@@ -618,8 +629,17 @@ class MegatronPPOActor(BasePPOActor):
         """
         # broadcast from last pp rank to all other pp ranks
         # TODO: actually, we just need to control the sampling order.
-        if self.config.router_replay.mode == "R3" and mpu.get_pipeline_model_parallel_world_size() == 1:
-            # PP1 already owns every layer: transfer routes only with each microbatch.
+        cpu_microbatch_staging = mpu.get_pipeline_model_parallel_world_size() == 1 and (
+            self.config.router_replay.mode == "R3"
+            or self.config.policy_loss.loss_mode in {"dppo_tv", "dppo_kl"}
+            or (self.config.eu_derpo.enabled and self.config.eu_derpo.version == "1.8.3"
+                and self.config.policy_loss.loss_mode == "vanilla" and not forward_only
+                and not use_dynamic_bsz and micro_batch_size == 1
+                and all(isinstance(value, torch.Tensor) and value.device.type == "cpu"
+                        for value in data.batch.values()))
+        )
+        if cpu_microbatch_staging:
+            # PP1 already owns every layer; preserve CPU rows until each microbatch H2D.
             mini_batch = data
             if not use_dynamic_bsz and (
                 "multi_modal_inputs" in data.non_tensor_batch or data.batch["position_ids"].dim() == 3
@@ -644,12 +664,9 @@ class MegatronPPOActor(BasePPOActor):
                 group=mpu.get_pipeline_model_parallel_group(),
             )
             mini_batch.to("cpu")
-        # Fixed R3 PP1 batches can be consolidated/locked; forward_step converts each mask locally.
-        if use_dynamic_bsz or not (
-            self.config.router_replay.mode == "R3" and mpu.get_pipeline_model_parallel_world_size() == 1
-        ):
+        # Fixed PP1 batches can be locked; forward_step converts each attention mask locally.
+        if use_dynamic_bsz or not cpu_microbatch_staging:
             mini_batch.batch["attention_mask"] = mini_batch.batch["attention_mask"].to(bool)
-        # split into micro-batches
         self.has_multi_modal_inputs = "multi_modal_inputs" in mini_batch.non_tensor_batch.keys()
         if self.has_multi_modal_inputs:
             mini_batch.batch["multi_modal_inputs"] = mini_batch.non_tensor_batch["multi_modal_inputs"]
@@ -743,7 +760,7 @@ class MegatronPPOActor(BasePPOActor):
                         raise RuntimeError("EU-DERPO loss closure is missing its actual-F route snapshot")
                     routes = eu_derpo_f_routes.to(device)
                     dppo = self.config.eu_derpo.expert_cluster_dppo
-                    eu_stats = cluster_statistics(
+                    eu_stats = (eu_derpo_v18.cluster_statistics if self.config.eu_derpo.version in {"1.8", "1.8.2", "1.8.3"} else cluster_statistics)(
                         log_prob.detach(),
                         data.get("rollout_log_probs"),
                         advantages,
@@ -760,9 +777,17 @@ class MegatronPPOActor(BasePPOActor):
                         optimization_anchor=self.config.eu_derpo.behavior_expert_is.behavior_source,
                     )
                     active_total = eu_stats.active.sum((1, 2)).float()
-                    coefficient, _ = edppo_token_coefficients(
-                        eu_stats, routes, response_mask, active_total
-                    )
+                    if self.config.eu_derpo.version == "1.8.3":
+                        coefficient = eu_derpo_v183.schedule_coefficients(
+                            eu_stats, routes, response_mask, mini_batch.meta_info["v183_global_tokens"],
+                            n_micro_batch, mpu.get_data_parallel_world_size(),
+                        )
+                    elif self.config.eu_derpo.version == "1.8.2":
+                        coefficient, _ = eu_derpo_v182.edppo_token_coefficients(eu_stats, routes, response_mask)
+                    else:
+                        coefficient, _ = (eu_derpo_v18.edppo_token_coefficients if self.config.eu_derpo.version == "1.8" else edppo_token_coefficients)(
+                            eu_stats, routes, response_mask, active_total
+                        )
                     if coefficient.shape != log_prob.shape or not torch.isfinite(coefficient).all():
                         raise RuntimeError("EU-DERPO actual-F token coefficient is non-finite or misaligned")
                     self.eu_derpo_observer.record_main_logprobs(
@@ -770,7 +795,9 @@ class MegatronPPOActor(BasePPOActor):
                     )
                     # The schedule averages these per-microbatch surrogates. Its scalar value
                     # differs from J_E-DPPO; its pure-math test checks the first-order gradient.
-                    pg_loss = -(coefficient * log_prob.float()).sum()
+                    main_log_prob = (log_prob.masked_fill(~response_mask.bool(), 0)
+                                     if self.config.eu_derpo.version in {"1.8.2", "1.8.3"} else log_prob)
+                    pg_loss = -(coefficient * main_log_prob.float()).sum()
                     pg_metrics = {"actor/eu_derpo/surrogate_loss": pg_loss.detach().item()}
                 else:
                     old_log_prob = data["old_log_probs"]
@@ -782,6 +809,9 @@ class MegatronPPOActor(BasePPOActor):
                     # Weights are computed centrally in trainer and added when algorithm.rollout_is=True
                     rollout_is_weights = data.get("rollout_is_weights", None)
                     policy_loss_kwargs = {}
+                    if loss_mode in {"dppo_tv", "dppo_kl"}:
+                        policy_loss_kwargs.update(rollout_log_probs=data.get("rollout_log_probs"),
+                                                  dppo_stats=self._dppo_stats)
                     if self.config.router_shift_weighting.enabled:
                         policy_loss_kwargs["router_shift_gamma"] = data["router_shift_gamma"]
                     pg_loss, pg_metrics = policy_loss_fn(
@@ -1144,6 +1174,9 @@ class MegatronPPOActor(BasePPOActor):
             and users have to combine the output in each dp rank manually.
 
         """
+        from verl.trainer.ppo.dppo import DPPOStats
+        dppo_mode = self.config.policy_loss.loss_mode in {"dppo_tv", "dppo_kl"}
+        self._dppo_stats = DPPOStats() if dppo_mode else None
         metrics = {}
         router_shift_totals = {"gamma_sum": 0.0, "clip_sum": 0.0, "token_count": 0}
         rs_weight_sum = 0.0
@@ -1197,6 +1230,7 @@ class MegatronPPOActor(BasePPOActor):
                     data.batch["response_mask"].cpu(),
                     data.batch["responses"].shape[1],
                     self._eu_derpo_optimizer_generation,
+                    optimizer=self.actor_optimizer,
                 )
                 self.tf_config.finalize_model_grads_func = self.eu_derpo_observer.wrap_native_finalize(
                     original_finalize
@@ -1247,38 +1281,40 @@ class MegatronPPOActor(BasePPOActor):
                     mini_batch_size=self.config.ppo_mini_batch_size,
                 )
                 if self.eu_derpo_observer is not None:
-                    for memory_stage in (
-                        "after_actual_f",
-                        "after_main_backward",
-                        "after_native_finalize",
-                        "after_eu_cache_complete",
-                    ):
-                        log_eu_derpo_memory(
-                            memory_stage, self.actor_optimizer, megatron_model_cpu_data_bytes(self.actor_module)
-                        )
+                    log_eu_derpo_memory("post_backward_before_statistics", self.actor_optimizer,
+                                        megatron_model_cpu_data_bytes(self.actor_module))
                     main_finished = time.perf_counter()
                     utility_sum, utility_sum_sq, utility_count, eu_metrics = self.eu_derpo_observer.finish_main_batch()
                     aggregation_started = time.perf_counter()
                     sample_ids = eu_state
-                    routes = self.eu_derpo_observer.routes_for(sample_ids)
-                    current_log_probs = self.eu_derpo_observer.current_logprobs_for(sample_ids)
                     dppo = self.config.eu_derpo.expert_cluster_dppo
-                    stats_eu = cluster_statistics(
-                        current_log_probs,
-                        data.batch["rollout_log_probs"].cpu(),
-                        data.batch["advantages"].cpu(),
-                        data.batch["response_mask"].cpu(),
-                        routes,
-                        self.eu_derpo_observer.num_experts,
-                        self._eu_derpo_delta_current if self.mctr_controller is not None else dppo.delta_e,
-                        dppo.diagnostics_only,
-                        aligned_old_logp=(
-                            data.batch["old_log_probs"].cpu()
-                            if self.config.eu_derpo.version in {"1.3", "1.4", "1.6"}
-                            else None
-                        ),
-                        optimization_anchor=self.config.eu_derpo.behavior_expert_is.behavior_source,
-                    )
+                    global_token_mean = self.config.eu_derpo.version == "1.8.3"
+                    if global_token_mean:
+                        stats_eu, objective = eu_derpo_v183.post_backward_statistics(
+                            self.eu_derpo_observer.consume_post_backward_rows(sample_ids),
+                            data.batch["rollout_log_probs"], data.batch["advantages"], data.batch["response_mask"],
+                            self.eu_derpo_observer.num_experts, self._eu_derpo_delta_current,
+                            dppo.diagnostics_only, self.config.eu_derpo.behavior_expert_is.behavior_source,
+                        )
+                    else:
+                        routes = self.eu_derpo_observer.routes_for(sample_ids)
+                        current_log_probs = self.eu_derpo_observer.current_logprobs_for(sample_ids)
+                        stats_eu = (eu_derpo_v18.cluster_statistics if self.config.eu_derpo.version in {"1.8", "1.8.2", "1.8.3"} else cluster_statistics)(
+                            current_log_probs,
+                            data.batch["rollout_log_probs"].cpu(),
+                            data.batch["advantages"].cpu(),
+                            data.batch["response_mask"].cpu(),
+                            routes,
+                            self.eu_derpo_observer.num_experts,
+                            self._eu_derpo_delta_current if self.mctr_controller is not None else dppo.delta_e,
+                            dppo.diagnostics_only,
+                            aligned_old_logp=(
+                                data.batch["old_log_probs"].cpu()
+                                if self.config.eu_derpo.version in {"1.3", "1.4", "1.6"}
+                                else None
+                            ),
+                            optimization_anchor=self.config.eu_derpo.behavior_expert_is.behavior_source,
+                        )
                     if self.config.eu_derpo.version in {"1.3", "1.4", "1.6"}:
                         if self._eu_derpo_rollout_routes is None or self._eu_derpo_rollout_route_mask is None:
                             raise RuntimeError("EU-DERPO V1.3 current-route diagnostic payload is missing")
@@ -1290,11 +1326,15 @@ class MegatronPPOActor(BasePPOActor):
                     active_total = stats_eu.active.sum((1, 2)).float()
                     mctr_observation = None
                     if self.mctr_controller is not None:
-                        outward_values = stats_eu.divergence[stats_eu.directional_outward]
-                        mctr_observation = _global_mctr_outward_p95(outward_values)
-                    _, objective = edppo_token_coefficients(
-                        stats_eu, routes, data.batch["response_mask"].cpu(), active_total
-                    )
+                        mctr_observation = _global_mctr_outward_p95(
+                            stats_eu.divergence[stats_eu.directional_outward]
+                        )
+                    if self.config.eu_derpo.version == "1.8.2":
+                        _, objective = eu_derpo_v182.edppo_token_coefficients(stats_eu, routes, data.batch["response_mask"].cpu())
+                    elif not global_token_mean:
+                        _, objective = (eu_derpo_v18.edppo_token_coefficients if self.config.eu_derpo.version == "1.8" else edppo_token_coefficients)(
+                            stats_eu, routes, data.batch["response_mask"].cpu(), active_total
+                        )
                     aggregation_seconds = time.perf_counter() - aggregation_started
                     if "alpha_min" in eu_metrics:
                         alpha_min = torch.tensor(eu_metrics["alpha_min"], device=get_device_id())
@@ -1314,8 +1354,16 @@ class MegatronPPOActor(BasePPOActor):
                         utility_cfg.min_group_size,
                         utility_cfg.min_std,
                     )
+                    statistics_seconds = time.perf_counter() - aggregation_started
+                    log_eu_derpo_memory("post_statistics_before_step_e", self.actor_optimizer,
+                                        megatron_model_cpu_data_bytes(self.actor_module))
                     auxiliary_started = time.perf_counter()
-                    auxiliary_metrics = self.eu_derpo_observer.run_router_only_step_e(
+                    finish_utility = (
+                        self.eu_derpo_observer.finish_streaming_utility
+                        if self.config.eu_derpo.utility_execution_mode == "streaming_diagnostic"
+                        else self.eu_derpo_observer.run_router_only_step_e
+                    )
+                    auxiliary_metrics = finish_utility(
                         sample_ids,
                         stats_eu,
                         normalized,
@@ -1323,6 +1371,10 @@ class MegatronPPOActor(BasePPOActor):
                         utility_cfg.lambda_u,
                         self._eu_derpo_optimizer_generation,
                     )
+                    if global_token_mean:
+                        auxiliary_metrics.update(self.eu_derpo_observer.hidden_store_metrics(
+                            eu_metrics, auxiliary_metrics, statistics_seconds
+                        ))
                     log_eu_derpo_memory("after_step_e", self.actor_optimizer)
                     auxiliary_objective = torch.tensor(
                         auxiliary_metrics["utility_objective"], dtype=torch.float32, device=get_device_id()
@@ -1339,9 +1391,17 @@ class MegatronPPOActor(BasePPOActor):
                     objective_device = objective.to(get_device_id())
                     if mpu.get_data_parallel_world_size() > 1:
                         torch.distributed.all_reduce(objective_device, group=mpu.get_data_parallel_group())
-                        objective_device /= mpu.get_data_parallel_world_size()
+                        if not global_token_mean:
+                            objective_device /= mpu.get_data_parallel_world_size()
                         torch.distributed.all_reduce(auxiliary_objective, group=mpu.get_data_parallel_group())
                         auxiliary_objective /= mpu.get_data_parallel_world_size()
+                    if global_token_mean:
+                        tokens = data.meta_info["v183_global_tokens"]
+                        responses = data.meta_info["v183_global_responses"]
+                        objective_device /= tokens
+                        metrics["actor/v183/global_valid_response_tokens"] = [tokens]
+                        metrics["actor/v183/global_accepted_responses"] = [responses]
+                        metrics["actor/v183/mean_response_tokens"] = [tokens / responses]
                     objective_log = objective_device.item()
                     auxiliary_metrics["utility_objective"] = auxiliary_objective.item()
                     metrics["actor/eu_derpo/objective_edppo"] = [objective_log]
@@ -1363,6 +1423,9 @@ class MegatronPPOActor(BasePPOActor):
                             ("u_hat", normalized[utility_count > 0]),
                             ("cluster_size", utility_count[utility_count > 0]),
                         ):
+                            # V1.8 reports raw arithmetic shift in log space below; rho is saturated.
+                            if self.config.eu_derpo.version in {"1.8", "1.8.2", "1.8.3"} and prefix == "rho_e":
+                                continue
                             values = _gather_diagnostic_values(values)
                             for key, value in distribution_stats(values, tuple(dppo.log_quantiles)).items():
                                 metrics[f"actor/eu_derpo/{prefix}_{key}"] = [value]
@@ -1396,9 +1459,14 @@ class MegatronPPOActor(BasePPOActor):
                                 values = _gather_diagnostic_values(values)
                                 for key, value in distribution_stats(values, (0.5, 0.9, 0.95, 0.99)).items():
                                     metrics[f"actor/eu_derpo/{prefix}_{key}"] = [value]
-                        elif self.config.eu_derpo.version == "1.7":
+                        elif self.config.eu_derpo.version in {"1.7", "1.8", "1.8.2", "1.8.3"}:
+                            ratio_diagnostic = (
+                                ("log_arithmetic_ratio", stats_eu.log_arithmetic_ratio[active])
+                                if self.config.eu_derpo.version in {"1.8", "1.8.2", "1.8.3"}
+                                else ("rho_e_beh", stats_eu.rho[active])
+                            )
                             for prefix, values in (
-                                ("rho_e_beh", stats_eu.rho[active]),
+                                ratio_diagnostic,
                                 ("d_beh", stats_eu.divergence[active]),
                             ):
                                 values = _gather_diagnostic_values(values)
@@ -1504,9 +1572,20 @@ class MegatronPPOActor(BasePPOActor):
                 self.eu_derpo_observer.validate_before_optimizer_step(
                     self._eu_derpo_optimizer_generation
                 )
+                if global_token_mean and (
+                    self.eu_derpo_observer.cache_backend == "ram_nfs_hybrid"
+                    or self.config.eu_derpo.utility_execution_mode == "streaming_diagnostic"
+                ):
+                    # All CPU consumers have finished. Only scalars, including the P95
+                    # observation, are needed across optimizer.step and its HDO allocations.
+                    del stats_eu, active_total, utility_sum, utility_sum_sq, utility_count, normalized, skipped
+                    if utility_cfg.diagnostics:
+                        del active, cluster_utility, outward, positive, negative, valid_uhat, ratio_diagnostic
+                    self.eu_derpo_observer.reclaim_step_e_payloads()
                 log_eu_derpo_memory("before_optimizer_step", self.actor_optimizer)
             log_r3_cuda_phase("before_optimizer_step", self.actor_optimizer, self.actor_module,
                               r3_enabled=self.config.router_replay.mode == "R3")
+            optimizer_call_started = time.perf_counter()
             try:
                 update_successful, grad_norm, num_zeros_in_grad = self.actor_optimizer.step()
             except Exception:
@@ -1516,6 +1595,12 @@ class MegatronPPOActor(BasePPOActor):
             log_r3_cuda_phase("after_optimizer_step", self.actor_optimizer, self.actor_module,
                               r3_enabled=self.config.router_replay.mode == "R3")
             if self.eu_derpo_observer is not None:
+                optimizer_call_seconds = time.perf_counter() - optimizer_call_started
+                metrics["actor/eu_derpo/timing_optimizer_call_s"] = [optimizer_call_seconds]
+                if global_token_mean and self.eu_derpo_observer.cache_backend == "ram_nfs_hybrid":
+                    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+                    print(f"EU-DERPO optimizer call rank={rank} generation={self._eu_derpo_optimizer_generation} "
+                          f"seconds={optimizer_call_seconds} scope=host_call_wall", flush=True)
                 log_eu_derpo_memory("after_optimizer_step", self.actor_optimizer)
                 eu_optimizer_steps += 1
                 self._eu_derpo_optimizer_generation += 1
@@ -1564,4 +1649,11 @@ class MegatronPPOActor(BasePPOActor):
                 raise RuntimeError("router-shift weighting requires at least one valid response token")
             metrics["actor/rs/weight_mean"] = [rs_weight_sum / rs_token_count]
         get_torch_device().empty_cache()
+        if dppo_mode:
+            kind = "tv" if self.config.policy_loss.loss_mode == "dppo_tv" else "kl"
+            delta = getattr(self.config.policy_loss, "dppo_delta_" + kind)
+            group = mpu.get_data_parallel_group() if mpu.get_data_parallel_world_size() > 1 else None
+            for key, value in self._dppo_stats.metrics(delta, kind, group).items():
+                metrics[key] = [value]
+            self._dppo_stats = None
         return metrics

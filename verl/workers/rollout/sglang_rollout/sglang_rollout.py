@@ -172,7 +172,9 @@ class ServerAdapter(BaseRollout):
         """
         await self._init_server_adapter()
         if self.device_mesh["infer_tp"].get_local_rank() == 0 and self.config.free_cache_engine:
-            if self.config.enable_rollout_routing_replay and "kv_cache" in tags and "cuda_graph" not in tags:
+            if (
+                self.config.enable_rollout_routing_replay or getattr(self.config, "cuda_graph_memory_saver", False)
+            ) and "kv_cache" in tags and "cuda_graph" not in tags:
                 # Recover graphs with KV cache, after the actor has offloaded its parameters.
                 tags = [*tags, "cuda_graph"]
             await self._engine.resume_memory_occupation(tags=tags)
@@ -182,7 +184,7 @@ class ServerAdapter(BaseRollout):
         await self._init_server_adapter()
         if self.device_mesh["infer_tp"].get_local_rank() == 0 and self.config.free_cache_engine:
             tags = ["kv_cache", "weights"]
-            if self.config.enable_rollout_routing_replay:
+            if self.config.enable_rollout_routing_replay or getattr(self.config, "cuda_graph_memory_saver", False):
                 tags.append("cuda_graph")
             await self._engine.release_memory_occupation(tags=tags)
 

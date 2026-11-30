@@ -202,7 +202,7 @@ def test_batch_staging_r3_pp1_is_microbatch_only(mode,pp,expected):
         batch=Batch()
         non_tensor_batch={}
         def to(self,device): events.append(device);return self
-    ns={'self':NS(config=NS(router_replay=NS(mode=mode))), 'data':Data(),
+    ns={'self':NS(config=NS(router_replay=NS(mode=mode), policy_loss=NS(loss_mode='vanilla'), eu_derpo=NS(enabled=False))), 'data':Data(),
         'mpu':NS(get_pipeline_model_parallel_world_size=lambda:pp,
                  get_pipeline_model_parallel_last_rank=lambda:0,get_pipeline_model_parallel_group=lambda:None),
         'get_device_id':lambda:'cuda','broadcast_dict_tensor':lambda *a,**k:events.append('broadcast'),
@@ -217,7 +217,7 @@ def test_r3_worker_cleanup_finally_on_error_and_disabled_unchanged():
     final=next(n.finalbody for n in fn.body if isinstance(n,ast.Try))
     for mode in ['R3','disabled']:
         events=[]
-        ns={'self':NS(config=NS(actor=NS(router_replay=NS(mode=mode)))), 'v13_route_diagnostic':None,
+        ns={'self':NS(config=NS(actor=NS(router_replay=NS(mode=mode), policy_loss=NS(loss_mode="vanilla")))), 'v13_route_diagnostic':None,
             'RouterReplay':NS(clear_global_indices=lambda:events.append('indices'),
                               clear_global_router_replay_action=lambda:events.append('action'))}
         try:
@@ -236,7 +236,7 @@ def test_backing_release_is_scoped_and_before_actor_compute(mode,eu,offload,expe
                        and x.func.id=='release_megatron_model_cpu_data' for x in ast.walk(n)))
     events=[]
     model=object()
-    ns={'self':NS(config=NS(actor=NS(router_replay=NS(mode=mode))),_is_offload_param=offload,
+    ns={'self':NS(config=NS(actor=NS(router_replay=NS(mode=mode), policy_loss=NS(loss_mode="vanilla"))),_is_offload_param=offload,
                   actor_module=model,actor_optimizer=object()),'eu_enabled':eu,'_GIB':2**30,
         'log_r3_cuda_phase':lambda *a,**k:None,'log_eu_derpo_memory':lambda *a,**k:None,'megatron_model_cpu_data_bytes':lambda m:0,
         'release_megatron_model_cpu_data':lambda m:events.append(('release',m)) or 123,
@@ -322,7 +322,7 @@ def execute_built_config(mode='R3',model_type='qwen3_moe',**changes):
     fields.update(changes)
     config=NS(**fields)
     before=vars(config).copy()
-    ns={'self':NS(config=NS(actor=NS(router_replay=NS(mode=mode))),tf_config=config,
+    ns={'self':NS(config=NS(actor=NS(router_replay=NS(mode=mode), policy_loss=NS(loss_mode="vanilla"))),tf_config=config,
                   hf_config=NS(model_type=model_type),rank=1),'override_transformer_config':{}}
     exec(compile(ast.Module(body=[block],type_ignores=[]),'built-config','exec'),ns)
     assert vars(config)==before  # Validate only; never mutate routing semantics.
@@ -416,7 +416,7 @@ def test_bulk_mask_assignment_is_skipped_only_for_fixed_r3_pp1(mode,pp,dynamic,c
         for child in ast.walk(n)))
     original=torch.tensor([[0,1,1]],dtype=torch.int64)
     ns={'self':NS(config=NS(router_replay=NS(mode=mode))),
-        'mpu':NS(get_pipeline_model_parallel_world_size=lambda:pp),'use_dynamic_bsz':dynamic,
+        'cpu_microbatch_staging':mode=='R3' and pp==1,'use_dynamic_bsz':dynamic,
         'mini_batch':NS(batch={'attention_mask':original})}
     exec(compile(ast.Module(body=[block],type_ignores=[]),'bulk-mask-guard','exec'),ns)
     actual=ns['mini_batch'].batch['attention_mask']
