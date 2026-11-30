@@ -149,7 +149,7 @@ def execute(old, lambda_u, *, fail=False):
                      loss_agg_mode="token-mean", entropy_coeff=0., use_kl_loss=False,
                      clip_ratio=.2, router_shift_weighting=Config(enabled=False),
                      router_replay=Config(mode="disabled"), megatron=Config(use_remove_padding=True))
-        actor = Config(config=cfg, actor_module=[case.model], tf_config=Config(virtual_pipeline_model_parallel_size=None),
+        actor = Config(config=cfg, actor_module=[case.model], actor_optimizer=None, tf_config=Config(virtual_pipeline_model_parallel_size=None),
                        router_shift_observer=None, eu_derpo_observer=case.observer,
                        mctr_controller=object(), _eu_derpo_delta_current=.012,
                        use_fused_kernels=False, mtp_config=None, hf_config=Config())
