@@ -556,7 +556,8 @@ class RayPPOTrainer:
         for test_data in self.val_dataloader:
             test_batch = DataProto.from_single_dict(test_data)
 
-            if "uid" not in test_batch.non_tensor_batch:
+            has_question_uid = "uid" in test_batch.non_tensor_batch
+            if not has_question_uid:
                 test_batch.non_tensor_batch["uid"] = np.array(
                     [str(uuid.uuid4()) for _ in range(len(test_batch.batch))], dtype=object
                 )
@@ -615,7 +616,12 @@ class RayPPOTrainer:
             # TODO: Can we keep special tokens except for padding tokens?
             input_texts = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in input_ids]
             sample_inputs.extend(input_texts)
-            sample_uids.extend(test_batch.non_tensor_batch["uid"])
+            eu = self.config.actor_rollout_ref.actor.eu_derpo
+            if not has_question_uid and eu.enabled and eu.version == "1.8.3":
+                # Pre-expanded AIME repeats the same prompt across validation batches.
+                sample_uids.extend(input_texts)
+            else:
+                sample_uids.extend(test_batch.non_tensor_batch["uid"])
 
             # evaluate using reward_function
             reward_tensor, reward_extra_info = extract_reward(test_batch)

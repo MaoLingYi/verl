@@ -173,3 +173,78 @@ def test_actor_objective_log_sums_shards_before_division(monkeypatch):
                      "v183_global_responses":len(z)}), metrics={}, auxiliary_metrics={}, auxiliary_objective=torch.tensor(0.))
     exec(compile(ast.Module(body=body[start:end+1],type_ignores=[]),str(path),"exec"),namespace)
     assert namespace["metrics"]["actor/eu_derpo/objective_edppo"][0] == pytest.approx(target.item())
+
+
+@pytest.mark.parametrize("supplied_uid", [False, True])
+def test_step50_validation_groups_preexpanded_questions_across_batches(tmp_path, supplied_uid):
+    import json
+    import os
+    import uuid
+    from collections import defaultdict
+    from datetime import datetime, timezone
+
+    import numpy as np
+    from omegaconf import OmegaConf
+    from test_eu_derpo_v1_8_execution_on_cpu import load
+
+    load("verl.trainer.ppo.dppo", ROOT / "verl/trainer/ppo/dppo.py")
+    history = tmp_path / "history.jsonl"
+    config = OmegaConf.create({
+        "actor_rollout_ref": {
+            "actor": {"eu_derpo": {"enabled": True, "version": "1.8.3"}},
+            "rollout": {"agent": {"num_workers": 1}, "val_kwargs": {
+                "n": 1, "do_sample": True, "temperature": .7, "top_p": .95, "top_k": -1,
+            }},
+        },
+        "trainer": {"aime24_validation_history": {"enabled": True, "path": str(history)},
+                    "default_local_dir": str(tmp_path)},
+        "data": {"max_response_length": 7167},
+    })
+
+    class Batch:
+        def __init__(self, start):
+            ids = torch.arange(start, start + 240) % 30
+            self.batch = ids[:, None]
+            self.non_tensor_batch = {"data_source": ["aime"] * len(ids)}
+            if supplied_uid:
+                self.non_tensor_batch["uid"] = [f"question-{i}" for i in ids.tolist()]
+
+        def __iter__(self):
+            return iter([NS(non_tensor_batch={})] * len(self.batch))
+
+        def repeat(self, repeat_times, interleave):
+            assert repeat_times == 1
+            return self
+
+        def union(self, output):
+            self.batch = output.batch
+            return self
+
+    def generate(batch):
+        assert batch.meta_info["validate"] and batch.meta_info["global_steps"] == 50
+        return NS(batch={"prompts": batch.batch, "responses": batch.batch})
+
+    def val_metrics(sources, uids, extra, turns):
+        expected = {f"question-{i}" if supplied_uid else str(i) for i in range(30)}
+        assert set(uids) == expected
+        return {}
+
+    trainer = NS(config=config, val_dataloader=[Batch(i) for i in range(0, 960, 240)],
+                 global_steps=50, use_rm=False, _get_gen_batch=lambda b: b,
+                 tokenizer=NS(eos_token_id=1, pad_token_id=0, decode=lambda row, **kw: str(row.item())),
+                 async_rollout_manager=NS(generate_sequences=generate),
+                 _maybe_log_val_generations=lambda **kw: None, _val_metrics_update=val_metrics)
+    source = ROOT / "verl/trainer/ppo/ray_trainer.py"
+    node = next(n for n in ast.walk(ast.parse(source.read_text(encoding="utf-8")))
+                if isinstance(n, ast.FunctionDef) and n.name == "_validate")
+    validate = compile_function(node, dict(
+        np=np, os=os, uuid=uuid, defaultdict=defaultdict, datetime=datetime, timezone=timezone,
+        DataProto=NS(from_single_dict=lambda b: b), pad_dataproto_to_divisor=lambda b, n: (b, 0),
+        unpad_dataproto=lambda b, pad_size: b, aime_accuracy_values=eu.aime_accuracy_values,
+        append_aime_history=eu.append_aime_history,
+        extract_reward=lambda b: (b.batch["responses"].eq(0).float(), {"acc": b.batch["responses"][:, 0].eq(0).tolist()}),
+    ), source)
+    result = validate(trainer)
+    assert result["val-aime24/avg_at_32"] == result["val-aime24/empirical_pass_at_32"] == 1 / 30
+    record = json.loads(history.read_text())
+    assert (record["global_step"], record["aime24_total"], record["aime24_correct"]) == (50, 960, 32)
