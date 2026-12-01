@@ -156,6 +156,104 @@ def _append_eu_derpo_scalar_metrics(metrics, observer_metrics):
             metrics[f"actor/eu_derpo/{key}"] = [value]
 
 
+class _GroupBoundedTeacher:
+    """Keep compact full-minibatch diagnostics while consuming each actual-F row once.
+
+    The observer supplies a complete group's already TP-summed utility scratch.
+    No collective, model call, or parameter-gradient mutation occurs here.
+    """
+
+    def __init__(self, observer, batch, utility_config, delta, diagnostics_only, anchor):
+        self.observer = observer
+        self.data = {
+            name: batch[name].detach().cpu()
+            for name in ("eu_derpo_sample_ids", "eu_derpo_prompt_group", "rollout_log_probs",
+                         "advantages", "response_mask")
+        }
+        self.batch_size = len(self.data["eu_derpo_sample_ids"])
+        self.utility_config = utility_config
+        self.delta = float(delta)
+        self.diagnostics_only = diagnostics_only
+        self.anchor = anchor
+        self.cursor = 0
+        self.compact = {}
+        self.normalized = None
+        self.skipped = None
+        self.total_active = None
+        self.numerator = torch.zeros((), dtype=torch.float64)
+        self.post_backward_seconds = 0.0
+        self._stats_type = None
+
+    @torch.no_grad()
+    def __call__(self, first, stop, utility_sum, utility_sum_sq, utility_count):
+        first, stop = int(first), int(stop)
+        if first != self.cursor or not first < stop <= self.batch_size:
+            raise RuntimeError("EU-DERPO group teacher rows are incomplete, duplicated, or out of order")
+        span = slice(first, stop)
+        groups = self.data["eu_derpo_prompt_group"]
+        if (not torch.all(groups[span] == groups[first])
+                or int((groups == groups[first]).sum()) != stop - first):
+            raise RuntimeError("EU-DERPO group teacher requires one complete prompt group")
+        utility_sum = utility_sum.detach().cpu()
+        utility_count = utility_count.detach().cpu()
+        if utility_sum.shape != utility_count.shape or utility_sum.shape[0] != stop - first:
+            raise RuntimeError("EU-DERPO group teacher utility rows do not match the closed group")
+        if utility_sum_sq is not None and utility_sum_sq.shape != utility_sum.shape:
+            raise RuntimeError("EU-DERPO group teacher squared utility shape differs")
+
+        started = time.perf_counter()
+        seen = 0
+        for offset, row in enumerate(self.observer.consume_post_backward_rows(
+            self.data["eu_derpo_sample_ids"][span]
+        )):
+            if offset >= stop - first:
+                raise RuntimeError("EU-DERPO group teacher received an extra actual-F row")
+            local_row = first + offset
+            row_span = slice(local_row, local_row + 1)
+            # Preserve legacy's FP64 numerator addition in original response order.
+            # Each call still uses the unchanged production statistics implementation.
+            stats, numerator = eu_derpo_v183.post_backward_statistics(
+                (row,), self.data["rollout_log_probs"][row_span],
+                self.data["advantages"][row_span], self.data["response_mask"][row_span],
+                self.observer.num_experts, self.delta, self.diagnostics_only, self.anchor,
+            )
+            self.numerator += numerator
+            for name in ("count", "rho", "divergence", "mask", "advantage",
+                         "directional_outward", "log_arithmetic_ratio"):
+                value = getattr(stats, name)
+                if name not in self.compact:
+                    self.compact[name] = value.new_empty((self.batch_size, *value.shape[1:]))
+                self.compact[name][row_span].copy_(value)
+            self._stats_type = type(stats)
+            seen += 1
+        if seen != stop - first:
+            raise RuntimeError("EU-DERPO group teacher missed an actual-F response")
+        self.post_backward_seconds += time.perf_counter() - started
+        stats = self._stats_type(**{name: value[span] for name, value in self.compact.items()})
+        if not torch.equal(stats.count, utility_count):
+            raise RuntimeError("EU-DERPO group teacher actual-F and TP-summed utility edge counts differ")
+        normalized, skipped = normalize_group_utility(
+            utility_sum, utility_count, groups[span], self.utility_config.eps_u,
+            self.utility_config.min_group_size, self.utility_config.min_std,
+        )
+        active = stats.active.sum((1, 2)).float()
+        if self.normalized is None:
+            self.normalized = normalized.new_empty((self.batch_size, *normalized.shape[1:]))
+            self.skipped = skipped.new_empty((self.batch_size, *skipped.shape[1:]))
+            self.total_active = active.new_empty(self.batch_size)
+        self.normalized[span].copy_(normalized)
+        self.skipped[span].copy_(skipped)
+        self.total_active[span].copy_(active)
+        self.cursor = stop
+        return stats, normalized, active
+
+    def finish(self):
+        if self.cursor != self.batch_size or self._stats_type is None:
+            raise RuntimeError("EU-DERPO group teacher did not cover the complete optimizer minibatch")
+        stats = self._stats_type(**self.compact)
+        return stats, self.numerator, self.normalized, self.skipped, self.total_active
+
+
 class MegatronPPOActor(BasePPOActor):
     def __init__(
         self,
@@ -338,6 +436,8 @@ class MegatronPPOActor(BasePPOActor):
                 cache_ram_soft_fraction=self.config.eu_derpo.cache_ram_soft_fraction,
                 cache_pressure_evict_mib=self.config.eu_derpo.cache_pressure_evict_mib,
                 utility_execution_mode=self.config.eu_derpo.utility_execution_mode,
+                utility_async_prefetch=self.config.eu_derpo.utility_async_prefetch,
+                lambda_u=self.config.eu_derpo.routing_utility.lambda_u,
             )
             if self.config.eu_derpo.version in {"1.6", "1.7", "1.8", "1.8.2", "1.8.3"}:
                 dppo = self.config.eu_derpo.expert_cluster_dppo
@@ -887,13 +987,19 @@ class MegatronPPOActor(BasePPOActor):
                 # TODO: support VLM with MoE
                 from verl.models.mcore.model_forward_1f1b_overlap import gptmodel_forward_1f1b_overlap
 
+            eu_derpo_observer = getattr(self, "eu_derpo_observer", None)
+            if (not forward_only and eu_derpo_observer is not None
+                    and eu_derpo_observer.mode == "main"
+                    and getattr(eu_derpo_observer, "utility_execution_mode", "legacy") == "group_bounded"):
+                # In PP1 the previous MB has completed backward at this entry.
+                # Close its group before installing the next MB's metadata.
+                eu_derpo_observer.before_main_forward()
             batch = next(batch_iter)
             # Capture CPU row metadata AFTER split/reorder, BEFORE microbatch H2D.
             # Keep the tensor in the batch contract; do not read its CUDA copy in observer hooks.
             router_shift_sample_ids = (
                 batch["router_shift_sample_ids"] if self.router_shift_observer is not None else None
             )
-            eu_derpo_observer = getattr(self, "eu_derpo_observer", None)
             eu_derpo_sample_ids = (
                 batch["eu_derpo_sample_ids"] if eu_derpo_observer is not None else None
             )
@@ -1194,6 +1300,7 @@ class MegatronPPOActor(BasePPOActor):
             if self.config.use_dynamic_bsz:
                 max_token_len = self.config.ppo_max_token_len_per_gpu * self.config.megatron.context_parallel_size
             eu_state = None
+            group_teacher = None
             original_finalize = self.tf_config.finalize_model_grads_func
             if self.eu_derpo_observer is not None:
                 required = {
@@ -1216,6 +1323,14 @@ class MegatronPPOActor(BasePPOActor):
                     self._eu_derpo_optimizer_generation,
                     optimizer=self.actor_optimizer,
                 )
+                if self.config.eu_derpo.utility_execution_mode == "group_bounded":
+                    group_teacher = _GroupBoundedTeacher(
+                        self.eu_derpo_observer, data.batch, self.config.eu_derpo.routing_utility,
+                        self._eu_derpo_delta_current,
+                        self.config.eu_derpo.expert_cluster_dppo.diagnostics_only,
+                        self.config.eu_derpo.behavior_expert_is.behavior_source,
+                    )
+                    self.eu_derpo_observer.group_teacher = group_teacher
                 self.tf_config.finalize_model_grads_func = self.eu_derpo_observer.wrap_native_finalize(
                     original_finalize
                 )
@@ -1273,7 +1388,9 @@ class MegatronPPOActor(BasePPOActor):
                     sample_ids = eu_state
                     dppo = self.config.eu_derpo.expert_cluster_dppo
                     global_token_mean = self.config.eu_derpo.version == "1.8.3"
-                    if global_token_mean:
+                    if group_teacher is not None:
+                        stats_eu, objective, normalized, skipped, active_total = group_teacher.finish()
+                    elif global_token_mean:
                         stats_eu, objective = eu_derpo_v183.post_backward_statistics(
                             self.eu_derpo_observer.consume_post_backward_rows(sample_ids),
                             data.batch["rollout_log_probs"], data.batch["advantages"], data.batch["response_mask"],
@@ -1307,7 +1424,8 @@ class MegatronPPOActor(BasePPOActor):
                             routes,
                             self._eu_derpo_rollout_route_mask,
                         )
-                    active_total = stats_eu.active.sum((1, 2)).float()
+                    if group_teacher is None:
+                        active_total = stats_eu.active.sum((1, 2)).float()
                     mctr_observation = None
                     if self.mctr_controller is not None:
                         mctr_observation = _global_mctr_outward_p95(
@@ -1320,6 +1438,8 @@ class MegatronPPOActor(BasePPOActor):
                             stats_eu, routes, data.batch["response_mask"].cpu(), active_total
                         )
                     aggregation_seconds = time.perf_counter() - aggregation_started
+                    if group_teacher is not None:
+                        aggregation_seconds += group_teacher.post_backward_seconds
                     if "alpha_min" in eu_metrics:
                         alpha_min = torch.tensor(eu_metrics["alpha_min"], device=get_device_id())
                         if mpu.get_pipeline_model_parallel_world_size() > 1:
@@ -1330,14 +1450,15 @@ class MegatronPPOActor(BasePPOActor):
                             )
                         eu_metrics["alpha_min"] = alpha_min.item()
                     utility_cfg = self.config.eu_derpo.routing_utility
-                    normalized, skipped = normalize_group_utility(
-                        utility_sum,
-                        utility_count,
-                        data.batch["eu_derpo_prompt_group"].cpu(),
-                        utility_cfg.eps_u,
-                        utility_cfg.min_group_size,
-                        utility_cfg.min_std,
-                    )
+                    if group_teacher is None:
+                        normalized, skipped = normalize_group_utility(
+                            utility_sum,
+                            utility_count,
+                            data.batch["eu_derpo_prompt_group"].cpu(),
+                            utility_cfg.eps_u,
+                            utility_cfg.min_group_size,
+                            utility_cfg.min_std,
+                        )
                     statistics_seconds = time.perf_counter() - aggregation_started
                     log_eu_derpo_memory("post_statistics_before_step_e", self.actor_optimizer,
                                         megatron_model_cpu_data_bytes(self.actor_module))
@@ -1355,6 +1476,7 @@ class MegatronPPOActor(BasePPOActor):
                         utility_cfg.lambda_u,
                         self._eu_derpo_optimizer_generation,
                     )
+                    statistics_seconds += auxiliary_metrics.get("group_teacher_seconds", 0.0)
                     if global_token_mean:
                         auxiliary_metrics.update(self.eu_derpo_observer.hidden_store_metrics(
                             eu_metrics, auxiliary_metrics, statistics_seconds
@@ -1515,10 +1637,17 @@ class MegatronPPOActor(BasePPOActor):
                             metrics[f"actor/eu_derpo/U_layer_{layer}_variance"] = [max(0.0, variance)]
                         metrics["actor/eu_derpo/timing_utility_aggregation_s"] = [aggregation_seconds]
                         main_total_seconds = main_finished - step_started
+                        main_excluding_group_utility = max(
+                            0.0, main_total_seconds - auxiliary_metrics.get("group_close_seconds", 0.0),
+                        )
+                        if group_teacher is not None:
+                            metrics["actor/eu_derpo/timing_main_forward_backward_excluding_group_utility_s"] = [
+                                main_excluding_group_utility
+                            ]
                         main_forward_seconds = metric_micro_batch["model_forward_seconds"]
                         metrics["actor/eu_derpo/timing_main_forward_s"] = [main_forward_seconds]
                         metrics["actor/eu_derpo/timing_main_backward_and_pipeline_s"] = [
-                            max(0.0, main_total_seconds - main_forward_seconds)
+                            max(0.0, main_excluding_group_utility - main_forward_seconds)
                         ]
                         metrics["actor/eu_derpo/timing_main_forward_backward_s"] = [main_total_seconds]
                         metrics["actor/eu_derpo/timing_aux_forward_s"] = [0.0]
@@ -1536,6 +1665,9 @@ class MegatronPPOActor(BasePPOActor):
                         metrics["actor/eu_derpo/max_memory_reserved_bytes"] = [memory[1].item()]
             finally:
                 self.tf_config.finalize_model_grads_func = original_finalize
+                if group_teacher is not None:
+                    self.eu_derpo_observer.group_teacher = None
+                    group_teacher = None
             if self.router_shift_observer is not None and not self.config.router_shift_weighting.enabled:
                 partial = metric_micro_batch.pop("router_shift")
                 for key in router_shift_totals:
@@ -1558,7 +1690,7 @@ class MegatronPPOActor(BasePPOActor):
                 )
                 if global_token_mean and (
                     self.eu_derpo_observer.cache_backend == "ram_nfs_hybrid"
-                    or self.config.eu_derpo.utility_execution_mode == "streaming_diagnostic"
+                    or self.config.eu_derpo.utility_execution_mode in {"streaming_diagnostic", "group_bounded"}
                 ):
                     # All CPU consumers have finished. Only scalars, including the P95
                     # observation, are needed across optimizer.step and its HDO allocations.
@@ -1572,7 +1704,10 @@ class MegatronPPOActor(BasePPOActor):
             if self.eu_derpo_observer is not None:
                 optimizer_call_seconds = time.perf_counter() - optimizer_call_started
                 metrics["actor/eu_derpo/timing_optimizer_call_s"] = [optimizer_call_seconds]
-                if global_token_mean and self.eu_derpo_observer.cache_backend == "ram_nfs_hybrid":
+                if global_token_mean and (
+                    self.eu_derpo_observer.cache_backend == "ram_nfs_hybrid"
+                    or self.config.eu_derpo.utility_execution_mode == "group_bounded"
+                ):
                     rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
                     print(f"EU-DERPO optimizer call rank={rank} generation={self._eu_derpo_optimizer_generation} "
                           f"seconds={optimizer_call_seconds} scope=host_call_wall", flush=True)

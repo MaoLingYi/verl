@@ -92,6 +92,7 @@ class EUDERPOConfig(BaseConfig):
     offload_optimizer_copy_params_for_rollout: bool = False
     route_attribution: bool = False
     utility_execution_mode: str = "legacy"
+    utility_async_prefetch: bool = False
     step_e_implementation: str = "actual_f_router_only"
     hidden_source: str = "actual_f"
     support_source: str = "actual_f"
@@ -113,8 +114,17 @@ class EUDERPOConfig(BaseConfig):
     def __post_init__(self):
         if not self.enabled:
             return
-        if self.utility_execution_mode not in {"legacy", "streaming_diagnostic"}:
+        if self.utility_execution_mode not in {"legacy", "streaming_diagnostic", "group_bounded"}:
             raise ValueError("Unknown EU-DERPO utility_execution_mode")
+        grouped = self.utility_execution_mode == "group_bounded"
+        if self.utility_async_prefetch and not grouped:
+            raise ValueError("Asynchronous Utility prefetch requires group_bounded")
+        if grouped and (
+            self.version != "1.8.3" or self.routing_utility.lambda_u != 0.2
+            or self.cache_backend != "cpu_pageable" or self.cache_root or self.cache_attempt_id
+            or type(self.cache_ram_node_bytes) is not int or not 0 < self.cache_ram_node_bytes <= 192 * 1024**3
+        ):
+            raise ValueError("group_bounded requires V1.8.3, lambda_u=0.2 and bounded pageable RAM")
         if self.utility_execution_mode == "streaming_diagnostic" and (
             self.version != "1.8.3" or self.routing_utility.lambda_u != 0.0
         ):
