@@ -623,9 +623,14 @@ class TestMegatronCheckpointManagerHDOResume(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("eu_derpo_checkpoint_test", eu_path)
         eu = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(eu)
-        saved_controller = eu.P95MCTRController(0.012, 0.0027, 0.012, 0.018)
+        for mode in ("adaptive", "fixed"):
+            with self.subTest(mode=mode):
+                self._round_trip_controller(eu, mode)
+
+    def _round_trip_controller(self, eu, mode):
+        saved_controller = eu.P95MCTRController(0.012, 0.0027, 0.012, 0.018, mode=mode)
         saved_controller.update(0.018, 7)
-        restored_controller = eu.P95MCTRController(0.012, 0.0027, 0.012, 0.018)
+        restored_controller = eu.P95MCTRController(0.012, 0.0027, 0.012, 0.018, mode=mode)
         manager = _manager(
             OrdinaryOptimizer(),
             extra_state_provider=saved_controller.state_dict,
@@ -657,7 +662,12 @@ class TestMegatronCheckpointManagerHDOResume(unittest.TestCase):
 
         self.assertEqual(restored_controller.delta_current, saved_controller.delta_current)
         self.assertEqual(restored_controller.controller_step, saved_controller.controller_step)
-        wrong_beta = eu.P95MCTRController(0.012, 0.01, 0.012, 0.018)
+        other_mode = "adaptive" if mode == "fixed" else "fixed"
+        other = eu.P95MCTRController(0.012, 0.0027, 0.012, 0.018, mode=other_mode)
+        manager.extra_state_loader = other.load_state_dict
+        with self.assertRaisesRegex(ValueError, "MCTR mode"):
+            manager.load_checkpoint("checkpoint", load_contents=("extra",), del_local_after_load=False)
+        wrong_beta = eu.P95MCTRController(0.012, 0.01, 0.012, 0.018, mode=mode)
         with self.assertRaisesRegex(ValueError, "differs from resolved config"):
             wrong_beta.load_state_dict(storage["checkpoint/dist_ckpt"]["eu_derpo_controller"])
 

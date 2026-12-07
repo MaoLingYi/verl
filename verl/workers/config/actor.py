@@ -78,6 +78,7 @@ class MCTRConfig(BaseConfig):
     beta: Optional[float] = None
     delta_min: Optional[float] = None
     delta_max: Optional[float] = None
+    mode: str = "adaptive"
 
 
 @dataclass
@@ -198,6 +199,10 @@ class EUDERPOConfig(BaseConfig):
         if utility.min_group_size < 2 or utility.eps_u <= 0 or utility.min_std < 0:
             raise ValueError("invalid Routing Utility normalization configuration")
         mctr = self.mctr
+        if mctr.mode not in ("adaptive", "fixed"):
+            raise ValueError(f"Unknown MCTR mode: {mctr.mode}")
+        if mctr.mode == "fixed" and (self.version != "1.8.3" or dppo.delta_e != 0.012):
+            raise ValueError("Fixed MCTR mode requires V1.8.3 with delta_e=0.012")
         if self.version in {"1.6", "1.7", "1.8", "1.8.2", "1.8.3"}:
             values = (mctr.beta, mctr.delta_min, mctr.delta_max, dppo.delta_e)
             if not mctr.enabled or any(value is None for value in values):

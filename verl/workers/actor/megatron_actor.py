@@ -443,7 +443,7 @@ class MegatronPPOActor(BasePPOActor):
                 dppo = self.config.eu_derpo.expert_cluster_dppo
                 mctr = self.config.eu_derpo.mctr
                 self.mctr_controller = P95MCTRController(
-                    dppo.delta_e, mctr.beta, mctr.delta_min, mctr.delta_max
+                    dppo.delta_e, mctr.beta, mctr.delta_min, mctr.delta_max, mode=mctr.mode
                 )
 
         config = get_model_config(self.actor_module[0])

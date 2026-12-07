@@ -46,13 +46,17 @@ class ClusterStatistics:
 class P95MCTRController:
     """Detached, one-step-lagged threshold state for EU-DERPO V1.6."""
 
-    def __init__(self, delta_initial: float, beta: float, delta_min: float, delta_max: float):
+    def __init__(self, delta_initial: float, beta: float, delta_min: float, delta_max: float, *, mode: str = "adaptive"):
         values = (delta_initial, beta, delta_min, delta_max)
         if not all(math.isfinite(float(value)) for value in values):
             raise ValueError("EU-DERPO MCTR parameters must be finite")
         if not 0 < beta <= 1 or not delta_min <= delta_initial <= delta_max:
             raise ValueError("EU-DERPO MCTR requires beta in (0,1] and bounded delta_initial")
-        self.delta_current = float(delta_initial)
+        if mode not in ("adaptive", "fixed"):
+            raise ValueError(f"Unknown MCTR mode: {mode}")
+        self.mode = mode
+        self.delta_initial = float(delta_initial)
+        self.delta_current = self.delta_initial
         self.beta = float(beta)
         self.delta_min = float(delta_min)
         self.delta_max = float(delta_max)
@@ -61,31 +65,33 @@ class P95MCTRController:
     def update(self, q_raw: float | None, outward_count: int) -> dict[str, float]:
         current = self.delta_current
         valid = outward_count > 0 and q_raw is not None and math.isfinite(float(q_raw))
-        if valid:
-            q_clipped = min(max(float(q_raw), self.delta_min), self.delta_max)
+        q_clipped = min(max(float(q_raw), self.delta_min), self.delta_max) if valid else current
+        adaptive = self.mode == "adaptive"
+        if adaptive and valid:
             delta_next = min(
                 max((1.0 - self.beta) * current + self.beta * q_clipped, self.delta_min),
                 self.delta_max,
             )
         else:
-            q_clipped = current
             delta_next = current
         self.delta_current = delta_next
         self.controller_step += 1
         return {
+            "mctr/adaptive_enabled": float(adaptive),
             "mctr/delta_current": current,
             "mctr/q_outward_p95_raw": float(q_raw) if q_raw is not None else float("nan"),
             "mctr/q_outward_p95_clipped": q_clipped,
             "mctr/delta_next": delta_next,
             "mctr/delta_change": delta_next - current,
             "mctr/outward_candidate_count": float(outward_count),
-            "mctr/bound_hit_min": float(delta_next == self.delta_min),
-            "mctr/bound_hit_max": float(delta_next == self.delta_max),
+            "mctr/bound_hit_min": float(adaptive and delta_next == self.delta_min),
+            "mctr/bound_hit_max": float(adaptive and delta_next == self.delta_max),
             "mctr/fallback_invalid_q": float(not valid),
         }
 
-    def state_dict(self) -> dict[str, float | int]:
+    def state_dict(self) -> dict[str, float | int | str]:
         return {
+            "mctr_mode": self.mode,
             "mctr_delta_current": self.delta_current,
             "mctr_controller_step": self.controller_step,
             "mctr_beta": self.beta,
@@ -93,7 +99,9 @@ class P95MCTRController:
             "mctr_delta_max": self.delta_max,
         }
 
-    def load_state_dict(self, state: dict[str, float | int]) -> None:
+    def load_state_dict(self, state: dict[str, float | int | str]) -> None:
+        if state.get("mctr_mode", "adaptive") != self.mode:
+            raise ValueError("Checkpoint MCTR mode differs from resolved config")
         required = {
             "mctr_delta_current", "mctr_controller_step", "mctr_beta", "mctr_delta_min", "mctr_delta_max"
         }
@@ -109,6 +117,8 @@ class P95MCTRController:
         step = int(state["mctr_controller_step"])
         if not math.isfinite(delta) or not self.delta_min <= delta <= self.delta_max or step < 0:
             raise ValueError("EU-DERPO V1.6 checkpoint MCTR state is invalid")
+        if self.mode == "fixed" and delta != self.delta_initial:
+            raise ValueError("Checkpoint fixed threshold differs from configured delta_e")
         self.delta_current = delta
         self.controller_step = step
 

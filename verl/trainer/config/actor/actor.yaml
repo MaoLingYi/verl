@@ -333,6 +333,7 @@ eu_derpo:
 
   mctr:
     _target_: verl.workers.config.MCTRConfig
+    mode: adaptive
     enabled: false
     beta: null
     delta_min: null
