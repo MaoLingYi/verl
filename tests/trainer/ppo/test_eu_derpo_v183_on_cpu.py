@@ -131,12 +131,14 @@ def test_variable_degree():
     torch.testing.assert_close(result,torch.tensor([[.15,.075,.075]]))
 
 
-def test_driver_counts_before_dispatch():
+@pytest.mark.parametrize("size", [8, 512])
+def test_driver_counts_before_dispatch(size):
     class Batch:
         def __len__(self):
             return self.batch["response_mask"].shape[0]
     batch = Batch()
-    batch.batch = {"response_mask": fixture()[3]}
+    batch.batch = {"response_mask": fixture()[3].repeat(size // 8, 1)}
+    batch.batch["advantages"] = torch.zeros_like(batch.batch["response_mask"])
     batch.meta_info = {}
     trainer = NS(use_legacy_worker_impl="enable",
                  config=NS(actor_rollout_ref=NS(rollout=NS(multi_turn=NS(enable=False),temperature=1.),
@@ -146,7 +148,7 @@ def test_driver_counts_before_dispatch():
     node = next(n for n in ast.walk(ast.parse(path.read_text(encoding="utf8")))
                 if isinstance(n,ast.FunctionDef) and n.name=="_update_actor")
     metadata = compile_function(node,{},path)(trainer,batch)
-    assert metadata["v183_global_tokens"]==21 and metadata["v183_global_responses"]==8
+    assert metadata["v183_global_tokens"] == 21 * (size // 8) and metadata["v183_global_responses"] == size
 
 def test_actor_objective_log_sums_shards_before_division(monkeypatch):
     z,b,a,m,r = fixture()

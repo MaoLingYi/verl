@@ -46,13 +46,18 @@ class ClusterStatistics:
 class P95MCTRController:
     """Detached, one-step-lagged threshold state for EU-DERPO V1.6."""
 
-    def __init__(self, delta_initial: float, beta: float, delta_min: float, delta_max: float):
+    def __init__(self, delta_initial: float, beta: float, delta_min: float, delta_max: float, *, mode: str = "adaptive"):
         values = (delta_initial, beta, delta_min, delta_max)
         if not all(math.isfinite(float(value)) for value in values):
             raise ValueError("EU-DERPO MCTR parameters must be finite")
-        if not 0 < beta <= 1 or not delta_min <= delta_initial <= delta_max:
+        if (not 0 < beta <= 1 or not 0 < delta_min < delta_max < 1 or not 0 < delta_initial < 1
+                or (mode == "adaptive" and not delta_min <= delta_initial <= delta_max)):
             raise ValueError("EU-DERPO MCTR requires beta in (0,1] and bounded delta_initial")
-        self.delta_current = float(delta_initial)
+        if mode not in ("adaptive", "fixed"):
+            raise ValueError(f"Unknown MCTR mode: {mode}")
+        self.mode = mode
+        self.delta_initial = float(delta_initial)
+        self.delta_current = self.delta_initial
         self.beta = float(beta)
         self.delta_min = float(delta_min)
         self.delta_max = float(delta_max)
@@ -61,31 +66,34 @@ class P95MCTRController:
     def update(self, q_raw: float | None, outward_count: int) -> dict[str, float]:
         current = self.delta_current
         valid = outward_count > 0 and q_raw is not None and math.isfinite(float(q_raw))
-        if valid:
-            q_clipped = min(max(float(q_raw), self.delta_min), self.delta_max)
+        q_clipped = min(max(float(q_raw), self.delta_min), self.delta_max) if valid else current
+        adaptive = self.mode == "adaptive"
+        if adaptive and valid:
             delta_next = min(
                 max((1.0 - self.beta) * current + self.beta * q_clipped, self.delta_min),
                 self.delta_max,
             )
         else:
-            q_clipped = current
             delta_next = current
         self.delta_current = delta_next
         self.controller_step += 1
         return {
+            "mctr/adaptive_enabled": float(adaptive),
             "mctr/delta_current": current,
             "mctr/q_outward_p95_raw": float(q_raw) if q_raw is not None else float("nan"),
             "mctr/q_outward_p95_clipped": q_clipped,
             "mctr/delta_next": delta_next,
             "mctr/delta_change": delta_next - current,
             "mctr/outward_candidate_count": float(outward_count),
-            "mctr/bound_hit_min": float(delta_next == self.delta_min),
-            "mctr/bound_hit_max": float(delta_next == self.delta_max),
+            "mctr/bound_hit_min": float(adaptive and delta_next == self.delta_min),
+            "mctr/bound_hit_max": float(adaptive and delta_next == self.delta_max),
             "mctr/fallback_invalid_q": float(not valid),
         }
 
-    def state_dict(self) -> dict[str, float | int]:
+    def state_dict(self) -> dict[str, float | int | str]:
         return {
+            "mctr_mode": self.mode,
+            "mctr_delta_initial": self.delta_initial,
             "mctr_delta_current": self.delta_current,
             "mctr_controller_step": self.controller_step,
             "mctr_beta": self.beta,
@@ -93,7 +101,11 @@ class P95MCTRController:
             "mctr_delta_max": self.delta_max,
         }
 
-    def load_state_dict(self, state: dict[str, float | int]) -> None:
+    def load_state_dict(self, state: dict[str, float | int | str]) -> None:
+        if state.get("mctr_delta_initial", self.delta_initial) != self.delta_initial:
+            raise ValueError("Checkpoint initial threshold differs from resolved config")
+        if state.get("mctr_mode", "adaptive") != self.mode:
+            raise ValueError("Checkpoint MCTR mode differs from resolved config")
         required = {
             "mctr_delta_current", "mctr_controller_step", "mctr_beta", "mctr_delta_min", "mctr_delta_max"
         }
@@ -107,8 +119,10 @@ class P95MCTRController:
             raise ValueError("EU-DERPO V1.6 checkpoint MCTR config differs from resolved config")
         delta = float(state["mctr_delta_current"])
         step = int(state["mctr_controller_step"])
-        if not math.isfinite(delta) or not self.delta_min <= delta <= self.delta_max or step < 0:
+        if not math.isfinite(delta) or (self.mode == "adaptive" and not self.delta_min <= delta <= self.delta_max) or step < 0:
             raise ValueError("EU-DERPO V1.6 checkpoint MCTR state is invalid")
+        if self.mode == "fixed" and delta != self.delta_initial:
+            raise ValueError("Checkpoint fixed threshold differs from configured delta_e")
         self.delta_current = delta
         self.controller_step = step
 
@@ -508,6 +522,37 @@ def aggregate_edge_utility(
     return sums, counts
 
 
+def unfiltered_batch_metrics(groups, response_mask, advantages, rewards, accuracy, rollout_n):
+    """One entry per original prompt or response; token fractions use all valid response tokens."""
+    mask = response_mask.detach().bool()
+    lengths = mask.sum(1)
+    acc = torch.as_tensor(accuracy, device=mask.device).reshape(-1) > 0
+    if len(acc) != len(groups) or not torch.all(groups.reshape(-1, rollout_n) == groups.reshape(-1, rollout_n)[:, :1]):
+        raise ValueError("EU unfiltered responses must retain complete contiguous prompt groups")
+    by_group = acc.reshape(-1, rollout_n)
+    scores = rewards.detach().sum(-1).reshape_as(by_group)
+    zero = advantages.detach().eq(0)
+    per_response = (advantages.detach() * mask).sum(1) / lengths.clamp_min(1)
+
+    def mean_length(selected):
+        return (lengths * selected).sum().item() / max(1, selected.sum().item())
+
+    tokens = lengths.sum().item()
+    return {
+        "all_correct_groups": by_group.all(1).sum().item(),
+        "all_wrong_groups": (~by_group.any(1)).sum().item(),
+        "mixed_groups": (by_group.any(1) & ~by_group.all(1)).sum().item(),
+        "nonconstant_reward_groups": (scores.amax(1) != scores.amin(1)).sum().item(),
+        "zero_advantage_response_fraction": ((zero | ~mask).all(1)).float().mean().item(),
+        "zero_advantage_token_fraction": (zero & mask).sum().item() / max(1, tokens),
+        "positive_advantage_response_length": mean_length(per_response > 0),
+        "negative_advantage_response_length": mean_length(per_response < 0),
+        "correct_response_length": mean_length(acc), "incorrect_response_length": mean_length(~acc),
+        "raw_accuracy": acc.float().mean().item(), "shaped_reward_mean": scores.mean().item(),
+        "generated_tokens": tokens, "training_tokens": tokens,
+    }
+
+
 def normalize_group_utility(
     utility_sum: torch.Tensor,
     utility_count: torch.Tensor,
@@ -515,6 +560,8 @@ def normalize_group_utility(
     eps_u: float,
     min_group_size: int,
     min_std: float,
+    diagnostics=None,
+    keep_mask=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     active = utility_count > 0
     utility = utility_sum / utility_count.masked_fill(~active, 1.0)
@@ -522,19 +569,71 @@ def normalize_group_utility(
     skipped = torch.zeros_like(active)
     for group in prompt_group.detach().unique():
         members = prompt_group == group
-        for layer in range(utility.shape[1]):
-            for expert in range(utility.shape[2]):
-                selected = members & active[:, layer, expert]
-                values = utility[selected, layer, expert]
-                if values.numel() < min_group_size:
-                    skipped[selected, layer, expert] = True
+        live = active[members]
+        values = utility[members]
+        n = live.sum(0)
+        # Keep the historical per-expert FP32 std and sensitivity units. Reuse these
+        # small (one prompt) tables for both cutoffs, including the R0 counterfactual.
+        centered = torch.zeros_like(values)
+        std = torch.zeros_like(n, dtype=torch.float32)
+        for layer in range(values.shape[1]):
+            for expert in range(values.shape[2]):
+                selected = live[:, layer, expert]
+                observations = values[selected, layer, expert]
+                if observations.numel() <= 1:
                     continue
-                std = values.float().std(unbiased=False)
-                if not torch.isfinite(std) or std < min_std:
-                    skipped[selected, layer, expert] = True
-                    continue
-                normalized[selected, layer, expert] = (values - values.mean()) / (std + eps_u)
+                std[layer, expert] = observations.float().std(unbiased=False)
+                centered[selected, layer, expert] = observations - observations.mean()
+        enough = n >= min_group_size
+        passed = enough & torch.isfinite(std) & (std >= min_std)
+        score = torch.where(passed, centered / (std + eps_u), 0.)
+        normalized[members] = score
+        skipped[members] = live & ~passed
+        if diagnostics is not None:
+            def add(name, value):
+                diagnostics[name] = diagnostics.get(name, 0.) + float(value)
+
+            add("active", n.sum())
+            add("small", n[~enough].sum())
+            add("low_std", n[enough & ~passed].sum())
+            add("zero_variance", n[std == 0].sum())
+            add("direct", (live & keep_mask[members] & (score != 0)).sum())
+            # Histogram counts normalization groups once, independent of their response count.
+            eligible_std = std[enough]
+            add("eligible_groups", enough.sum())
+            add("std_sum", eligible_std.double().sum())
+            for cutoff in (1e-7, 5e-7, 1e-6):
+                add(f"groups_le_{cutoff:g}", (eligible_std <= cutoff).sum())
+            for label, threshold, eps in (("actual", min_std, eps_u), ("old", 5e-7, 1e-6)):
+                ok = enough & torch.isfinite(std) & (std >= threshold)
+                y = score if label == "actual" else torch.where(ok, centered / (std + eps), 0.)
+                add(label + "_pass", n[ok].sum())
+                add(label + "_sum", y.double().sum())
+                add(label + "_sq", y.double().square().sum())
+                add(label + "_abs", y.double().abs().sum())
+                add(label + "_nonzero", (y != 0).sum())
     return _finite("normalized utility", normalized).detach(), skipped.detach()
+
+
+def teacher_diagnostic_metrics(totals):
+    active = max(1., totals["active"])
+    groups = max(1., totals["eligible_groups"])
+    result = {k + "_active_entry_fraction": totals[k] / active
+              for k in ("small", "low_std", "zero_variance", "direct")}
+    result["active_entries"] = totals["active"]
+    result["eligible_normalization_groups"] = totals["eligible_groups"]
+    result["eligible_group_std_mean"] = totals["std_sum"] / groups
+    for key in totals:
+        if key.startswith("groups_le_"):
+            result[key + "_fraction"] = totals[key] / groups
+    for label in ("actual", "old"):
+        coverage = totals[label + "_pass"] / active
+        result[label + "_coverage"] = coverage
+        result[label + "_skip_fraction"] = 1. - coverage
+        result[label + "_normalized_std"] = math.sqrt(max(0., totals[label + "_sq"] / active
+                                                          - (totals[label + "_sum"] / active) ** 2))
+        result[label + "_nonzero_mean_abs"] = totals[label + "_abs"] / max(1., totals[label + "_nonzero"])
+    return result
 
 
 def distribution_stats(values: torch.Tensor, quantiles: tuple[float, ...]) -> dict[str, float]:

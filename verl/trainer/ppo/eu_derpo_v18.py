@@ -1,6 +1,6 @@
 """V1.8 fixed-support expert-cluster surrogate (V18-6 through V18-16).
 
-Raw log-arithmetic ratio controls direction; each token retains its own cap5
+Raw log-arithmetic ratio controls direction; each token retains its own capped
 gradient. Neither this statistic nor sampled-token TV is a full-policy bound.
 """
 from __future__ import annotations
@@ -20,17 +20,17 @@ class TokenAwareStatistics(ClusterStatistics):
     log_arithmetic_ratio: torch.Tensor | None = None
 
 
-def capped_surrogate(log_ratio):
-    """H5(exp(delta)), stable even when exp(delta) would overflow."""
-    boundary = math.log(5.0)
+def capped_surrogate(log_ratio, importance_cap=5.0):
+    """H_C(exp(delta)), stable even when exp(delta) would overflow."""
+    boundary = math.log(importance_cap)
     return torch.where(log_ratio <= boundary, log_ratio.clamp(max=boundary).exp(),
-                       5.0 * (1.0 + log_ratio - boundary))
+                       importance_cap * (1.0 + log_ratio - boundary))
 
 
 @torch.no_grad()
 def cluster_statistics(current_logp, behavior_logp, advantages, response_mask, routes,
                        num_experts, delta_e, diagnostics_only=False,
-                       aligned_old_logp=None, optimization_anchor="rollout"):
+                       aligned_old_logp=None, optimization_anchor="rollout", importance_cap=5.0):
     if behavior_logp is None or aligned_old_logp is not None or optimization_anchor != "rollout":
         raise ValueError("V1.8 requires actual rollout behavior, without old recompute")
     if diagnostics_only or delta_e is None or not math.isfinite(delta_e) or delta_e < 0:
@@ -92,8 +92,8 @@ def cluster_statistics(current_logp, behavior_logp, advantages, response_mask, r
     # Saturate only the diagnostic exp; all direction decisions use raw log_mean.
     rho = log_mean.clamp(max=math.log(torch.finfo(dtype).max)-1).exp().masked_fill(~active, 0)
     return TokenAwareStatistics(count, rho, divergence, keep, a,
-        directional_outward=outward, token_weight=delta.clamp(max=math.log(5)).exp(),
-        token_surrogate=capped_surrogate(delta), log_arithmetic_ratio=log_mean)
+        directional_outward=outward, token_weight=delta.clamp(max=math.log(importance_cap)).exp(),
+        token_surrogate=capped_surrogate(delta, importance_cap), log_arithmetic_ratio=log_mean)
 
 
 @torch.no_grad()

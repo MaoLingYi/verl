@@ -39,13 +39,13 @@ def compile_function(node, namespace, filename):
     return namespace[node.name]
 
 
-def actor_loss(log_prob, behavior, advantage, mask, routes, delta, version="1.8", *, counts=None, return_stats=False):
+def actor_loss(log_prob, behavior, advantage, mask, routes, delta, version="1.8", *, counts=None, return_stats=False, importance_cap=5.0):
     path = ROOT / "verl/workers/actor/megatron_actor.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     branch = next(node for node in ast.walk(tree) if isinstance(node, ast.If)
                   and ast.unparse(node.test) == "self.config.eu_derpo.enabled"
                   and any(isinstance(n, ast.Name) and n.id == "eu_stats" for n in ast.walk(node)))
-    cfg = SimpleNamespace(version=version, expert_cluster_dppo=SimpleNamespace(delta_e=delta, diagnostics_only=False),
+    cfg = SimpleNamespace(version=version, expert_cluster_dppo=SimpleNamespace(delta_e=delta, diagnostics_only=False, importance_cap=importance_cap),
                           behavior_expert_is=SimpleNamespace(behavior_source="rollout"))
     recorded = []
     observer = SimpleNamespace(num_experts=3, record_main_logprobs=lambda *args: recorded.append(args))

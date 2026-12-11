@@ -182,3 +182,15 @@ def test_actual_fit_logs_overlong_scalars_only_for_accepted_groups(monkeypatch, 
     assert logs[0]["overlong_reward/min"] == -1.
     assert logs[0]["length/accepted/max"] == 16384
     assert "old_log_probs" not in updates[0].batch
+
+
+@pytest.mark.parametrize("length,penalty", [(5374,0), (5375,0), (5376,-1/1792), (6271,-.5), (7167,-1)])
+def test_moonlight_native8k_calibrated_ors(reward_loader, length, penalty):
+    async def run():
+        cfg = config("dapo", True)
+        cfg.reward.reward_kwargs.max_resp_len = 7167
+        cfg.reward.reward_kwargs.overlong_buffer_cfg.len = 1792
+        return await reward_loader(cfg, TOKENIZER).run_single(Sample(length, True))
+    result = asyncio.run(run())
+    assert result["reward_extra_info"]["acc"]
+    assert result["reward_score"] == pytest.approx(1 + penalty)

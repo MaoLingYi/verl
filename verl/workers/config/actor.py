@@ -78,6 +78,7 @@ class MCTRConfig(BaseConfig):
     beta: Optional[float] = None
     delta_min: Optional[float] = None
     delta_max: Optional[float] = None
+    mode: str = "adaptive"
 
 
 @dataclass
@@ -92,6 +93,7 @@ class EUDERPOConfig(BaseConfig):
     offload_optimizer_copy_params_for_rollout: bool = False
     route_attribution: bool = False
     utility_execution_mode: str = "legacy"
+    utility_async_prefetch: bool = False
     step_e_implementation: str = "actual_f_router_only"
     hidden_source: str = "actual_f"
     support_source: str = "actual_f"
@@ -113,8 +115,17 @@ class EUDERPOConfig(BaseConfig):
     def __post_init__(self):
         if not self.enabled:
             return
-        if self.utility_execution_mode not in {"legacy", "streaming_diagnostic"}:
+        if self.utility_execution_mode not in {"legacy", "streaming_diagnostic", "group_bounded"}:
             raise ValueError("Unknown EU-DERPO utility_execution_mode")
+        grouped = self.utility_execution_mode == "group_bounded"
+        if self.utility_async_prefetch and not grouped:
+            raise ValueError("Asynchronous Utility prefetch requires group_bounded")
+        if grouped and (
+            self.version != "1.8.3" or not (self.routing_utility.lambda_u is not None and self.routing_utility.lambda_u > 0)
+            or self.cache_backend != "cpu_pageable" or self.cache_root or self.cache_attempt_id
+            or type(self.cache_ram_node_bytes) is not int or not 0 < self.cache_ram_node_bytes <= 192 * 1024**3
+        ):
+            raise ValueError("group_bounded requires V1.8.3, positive lambda_u and bounded pageable RAM")
         if self.utility_execution_mode == "streaming_diagnostic" and (
             self.version != "1.8.3" or self.routing_utility.lambda_u != 0.0
         ):
@@ -172,7 +183,9 @@ class EUDERPOConfig(BaseConfig):
             raise ValueError("EU-DERPO delta_e must be in (0, 1)")
         if any(not 0 <= quantile <= 1 for quantile in dppo.log_quantiles):
             raise ValueError("EU-DERPO diagnostic quantiles must be in [0, 1]")
-        if self.version in {"1.8", "1.8.2", "1.8.3"} and dppo.importance_cap != 5.0:
+        if self.version == "1.8.3" and not 0 < dppo.importance_cap < float("inf"):
+            raise ValueError("importance_cap must be finite and positive")
+        if self.version in {"1.8", "1.8.2"} and dppo.importance_cap != 5.0:
             raise ValueError("V1.8 freezes token importance_cap=5")
         utility = self.routing_utility
         if self.version in {"1.7", "1.8", "1.8.2", "1.8.3"}:
@@ -185,16 +198,24 @@ class EUDERPOConfig(BaseConfig):
                 raise ValueError("EU-DERPO V1.3/V1.4/V1.6 require the live DPPO mask and mandatory diagnostics")
         if self.version == "1.3" and (dppo.delta_e != 0.02 or utility.lambda_u != 0.10):
             raise ValueError("EU-DERPO V1.3 freezes delta_e=0.02 and lambda_u=0.10")
+        if self.version == "1.8.3" and not (0 < utility.min_std < float("inf") and 0 < utility.eps_u < float("inf")):
+            raise ValueError("V1.8.3 teacher thresholds must be positive and finite")
         if utility.min_group_size < 2 or utility.eps_u <= 0 or utility.min_std < 0:
             raise ValueError("invalid Routing Utility normalization configuration")
         mctr = self.mctr
+        if mctr.mode not in ("adaptive", "fixed"):
+            raise ValueError(f"Unknown MCTR mode: {mctr.mode}")
+        if mctr.mode == "fixed" and self.version != "1.8.3":
+            raise ValueError("Fixed MCTR mode requires V1.8.3 with an explicit delta_e")
         if self.version in {"1.6", "1.7", "1.8", "1.8.2", "1.8.3"}:
             values = (mctr.beta, mctr.delta_min, mctr.delta_max, dppo.delta_e)
             if not mctr.enabled or any(value is None for value in values):
                 raise ValueError("EU-DERPO V1.6 requires explicit MCTR beta, bounds, and delta_0")
-            if (mctr.delta_min, mctr.delta_max) != (0.012, 0.018):
+            if self.version != "1.8.3" and (mctr.delta_min, mctr.delta_max) != (0.012, 0.018):
                 raise ValueError("EU-DERPO V1.6 freezes MCTR bounds to [0.012, 0.018]")
-            if not 0 < mctr.beta <= 1 or not mctr.delta_min <= dppo.delta_e <= mctr.delta_max:
+            if not 0 < mctr.delta_min < mctr.delta_max < 1:
+                raise ValueError("MCTR requires ordered bounds in (0,1)")
+            if not 0 < mctr.beta <= 1 or (mctr.mode == "adaptive" and not mctr.delta_min <= dppo.delta_e <= mctr.delta_max):
                 raise ValueError("EU-DERPO V1.6 requires beta in (0,1] and delta_0 inside MCTR bounds")
         elif mctr.enabled or any(value is not None for value in (mctr.beta, mctr.delta_min, mctr.delta_max)):
             raise ValueError("EU-DERPO MCTR is valid only in V1.6/V1.7")

@@ -312,6 +312,8 @@ def fit_harness(monkeypatch, version, rounds, *, steps=1, target=128, batches_pe
         advantages_seen.append(data.non_tensor_batch["uid"].copy())
         assert len(data) == target * 8
         assert eu.validate_prompt_groups(data.batch["eu_derpo_prompt_group"], 8).tolist() == [8] * target
+        rewards = data.batch["rm_scores"].sum(1).reshape(-1, 8)
+        data.batch["advantages"] = (rewards - rewards.mean(1, keepdim=True)).reshape(-1, 1) * data.batch["response_mask"]
         return data
 
     def update(data):
@@ -569,7 +571,8 @@ def test_production_dataloader_checkpoint_blocks_preserve_state_and_raw_epoch(ve
     saved = {}
     restored = {}
     trainer = types.SimpleNamespace(
-        config=OmegaConf.create({"actor_rollout_ref": {"actor": {"eu_derpo": {"enabled": True, "version": version}}}}),
+        config=OmegaConf.create({"trainer": {"experiment_name": "legacy"},
+                                 "actor_rollout_ref": {"actor": {"eu_derpo": {"enabled": True, "version": version}}}}),
         raw_data_epoch=7,
         train_dataloader=types.SimpleNamespace(state_dict=lambda: {"iterator_position": 2},
                                              load_state_dict=lambda state: restored.update(state)),
@@ -643,3 +646,21 @@ def test_real_fit_ds_refill_keeps_replicas_awake_until_collector_ready(monkeypat
         "update_weights:0", "generate", "generate", "generate",
         "sleep", "actor_update", "update_weights:1",
     ]
+
+
+def test_unfiltered_v183_keeps_all_groups_and_tokens(monkeypatch):
+    patterns = [[1]*8] * 16 + [[0]*8] * 16 + [MIXED] * 32
+    raw = batch(patterns)
+    raw.batch["rm_scores"][:, -1] = 2 * torch.tensor(patterns).flatten() - 1
+    trainer, run, updates, seen, logs = fit_harness(monkeypatch, "1.8.3", [raw], target=64)
+    monkeypatch.setitem(sys.modules, "verl.trainer.ppo.eu_derpo", eu)
+    run()
+    assert len(trainer.consumed) == len(updates) == len(seen) == 1
+    data = updates[0]
+    assert data.batch["eu_derpo_sample_ids"].tolist() == list(range(512))
+    for rank, replica in enumerate(data.chunk(4)):
+        assert replica.batch["eu_derpo_prompt_group"].tolist() == torch.arange(16*rank, 16*(rank+1)).repeat_interleave(8).tolist()
+    metrics = logs[0]
+    assert [metrics["unfiltered/" + k] for k in ("all_correct_groups", "all_wrong_groups", "mixed_groups")] == [16,16,32]
+    assert metrics["unfiltered/zero_advantage_token_fraction"] == .5
+    assert metrics["unfiltered/generated_tokens"] == metrics["unfiltered/training_tokens"] == 4096

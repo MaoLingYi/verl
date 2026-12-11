@@ -26,7 +26,14 @@ GIB = 1024**3
 HOST_RAM_SAFETY_MARGIN_BYTES = 32 * GIB
 
 
-def _selected_support_loss(logits, support, coefficient, lambda_u):
+def _selected_log_q(selected_logits, normalized_sigmoid):
+    scores = selected_logits.float()
+    if normalized_sigmoid:
+        scores = torch.nn.functional.logsigmoid(scores)
+    return scores.log_softmax(-1)
+
+
+def _selected_support_loss(logits, support, coefficient, lambda_u, normalized_sigmoid=False):
     """Return -lambda*J_U and J_U on the fixed actual-F selected support."""
     flat = logits.reshape(-1, logits.shape[-1])
     ids = support.to(device=flat.device, dtype=torch.long)
@@ -37,7 +44,8 @@ def _selected_support_loss(logits, support, coefficient, lambda_u):
             f"support={tuple(ids.shape)}, coefficient={tuple(weights.shape)}"
         )
     selected_logits = flat.gather(-1, ids)
-    log_q = selected_logits.float().log_softmax(-1)
+    # Unlike native combine (sum + 1e-20), q is a normalized distribution even in the underflow tail.
+    log_q = _selected_log_q(selected_logits, normalized_sigmoid)
     objective = (weights * log_q).sum()
     return -float(lambda_u) * objective, objective
 
@@ -288,7 +296,7 @@ class EUDERPOObserver:
     def __init__(self, models, tf_config, diagnostics=False, route_attribution=False, staging_mib=64,
                  cache_backend="cpu_pageable", cache_root=None, cache_attempt_id=None, cache_ram_node_bytes=0,
                  cache_io_batch_mib=4, cache_ram_soft_fraction=None, cache_pressure_evict_mib=64,
-                 utility_execution_mode="legacy", moonlight=False):
+                 utility_execution_mode="legacy", utility_async_prefetch=False, lambda_u=None, moonlight=False):
         required = {
             "moe_router_score_function": "softmax",
             "moe_router_pre_softmax": False,
@@ -310,8 +318,8 @@ class EUDERPOObserver:
             "recompute_num_layers": 1,
         }
         if moonlight:
-            if utility_execution_mode != "streaming_diagnostic":
-                raise ValueError("Moonlight EU-DERPO requires V1.8.3 streaming diagnostics")
+            if utility_execution_mode not in {"streaming_diagnostic", "group_bounded"}:
+                raise ValueError("Moonlight EU-DERPO requires streaming diagnostics or group-bounded replay")
             required.update(
                 moe_router_score_function="sigmoid",
                 moe_router_pre_softmax=True,
@@ -334,11 +342,22 @@ class EUDERPOObserver:
         if mpu.get_data_parallel_world_size() != 4 or mpu.get_expert_data_parallel_world_size() != 1:
             raise ValueError("EU-DERPO PP1 integration requires dense DP=4 and Expert DP=1")
 
+        if utility_execution_mode == "group_bounded" and (
+            getattr(tf_config, "overlap_moe_expert_parallel_comm", False)
+            or getattr(tf_config, "hybrid_context_parallel", False)
+        ):
+            raise ValueError("group_bounded requires the serial PP1 forward/backward schedule")
         self.tf_config = tf_config
         self.combine_scale = float(tf_config.moe_router_topk_scaling_factor) if moonlight else None
         if moonlight and (not math.isfinite(self.combine_scale) or self.combine_scale <= 0):
             raise ValueError("Moonlight requires a finite positive routed scaling factor")
         self.utility_execution_mode = utility_execution_mode
+        self.utility_async_prefetch = utility_async_prefetch
+        self.lambda_u = lambda_u
+        self.group_teacher = None
+        self._group_replay = None
+        self._group_pressure = None
+        self._group_teacher_tables = None
         self.diagnostics = bool(diagnostics)
         self.route_attribution = bool(route_attribution)
         self.routers = [
@@ -454,7 +473,7 @@ class EUDERPOObserver:
         if hasattr(router, "_verl_eu_derpo_original_gating") or hasattr(router, "_verl_router_shift_original_gating"):
             raise RuntimeError("EU-DERPO Router hooks cannot be combined with Router Shift hooks")
         router._verl_eu_derpo_original_gating = router.gating
-        if self.utility_execution_mode == "streaming_diagnostic" and self.combine_scale is None:
+        if self.utility_execution_mode == "streaming_diagnostic":
             original = router.gating
 
             def gating(_router, *args, **kwargs):
@@ -704,7 +723,15 @@ class EUDERPOObserver:
         )
 
         measure = HiddenMemoryHeadroom(_raylet_linux_memory_limit(), soft_fraction=self.cache_ram_soft_fraction)
-        headroom = measure()
+
+        def live_headroom():
+            soft = measure()
+            if self.utility_execution_mode != "group_bounded" or not soft:
+                return soft
+            # Honor a live Ray threshold below the requested soft fraction too.
+            return min(soft, measure.last_snapshot["hard_headroom_bytes"])
+
+        headroom = live_headroom()
         try:
             inventory = estimate_hdo_memory(optimizer)
             hdo_growth = hdo_growth_reserve(inventory)
@@ -726,7 +753,8 @@ class EUDERPOObserver:
         cluster_workspace = responses * layers * self.num_experts * 64
         nonhidden = resident + routes + stats_scratch + cluster_workspace
         # Missing HDO topology cannot authorize optional payload RAM on any owner.
-        record = [planned_bytes, headroom if hdo_growth is not None else 0, nonhidden, hdo_growth or 0, phase_bytes]
+        record = [planned_bytes, headroom if hdo_growth is not None else 0, nonhidden,
+                  hdo_growth or 0, phase_bytes, resident]
         rank = 0
         records = [record]
         if torch.distributed.is_initialized():
@@ -735,11 +763,15 @@ class EUDERPOObserver:
             gathered = [torch.empty_like(local) for _ in range(torch.distributed.get_world_size())]
             torch.distributed.all_gather(gathered, local)
             records = torch.stack(gathered).cpu().tolist()
-        demand, headrooms, overhead, growth, phase = zip(*records)
+        demand, headrooms, overhead, growth, phase, fixed_resident = zip(*records)
         reserves = [sum(items) for items in zip(overhead, growth, phase)]
         low = sum(reserves) + HOST_RAM_SAFETY_MARGIN_BYTES
         quotas = hidden_ram_quotas(demand, self.cache_ram_node_bytes, headrooms, reserves,
                                   HOST_RAM_SAFETY_MARGIN_BYTES + GIB, self.hidden_size * 2)
+        if self.utility_execution_mode == "group_bounded":
+            # Admission above included these fixed buffers. Once allocated, OS
+            # headroom already reflects them. Keep future workspace/HDO/phase reserves.
+            low -= sum(fixed_resident)
         sampled_at = time.monotonic()
         slack = headroom - low
 
@@ -748,7 +780,7 @@ class EUDERPOObserver:
             nonlocal sampled_at, slack
             now = time.monotonic()
             if force or now - sampled_at >= .25:
-                slack = measure() - low
+                slack = live_headroom() - low
                 sampled_at = now
             return slack
 
@@ -801,12 +833,81 @@ class EUDERPOObserver:
         def wrapped(*args, **kwargs):
             if self._native_finalize_count != 0 or self._native_finalize_completed:
                 raise RuntimeError("EU-DERPO native finalize_model_grads was invoked more than once")
+            if self.utility_execution_mode == "group_bounded":
+                self._close_backward_group(final=True)
             result = original_finalize(*args, **kwargs)
             self._native_finalize_count += 1
             self._native_finalize_completed = True
             return result
 
         return wrapped
+
+    def before_main_forward(self):
+        # PP1 no-pipeline schedule has returned from the previous backward here.
+        completed = self._group_forward_count
+        if completed and completed % 8 == 0:
+            self._close_backward_group(final=False)
+
+    def _close_backward_group(self, *, final):
+        from megatron.core import parallel_state as mpu
+
+        close_started = time.perf_counter()
+        replay = self._group_replay
+        slot = replay.groups_completed
+        first, stop = slot * 8, (slot + 1) * 8
+        error = None
+        try:
+            if self._capture_io_error is not None:
+                raise self._capture_io_error
+            if (stop != self._group_forward_count or final != (stop == len(self._sample_row))
+                    or self._native_finalize_count or self._active is not None
+                    or any(self._pending_recompute) or self._pending_alpha or self._pending_forward_logits):
+                raise RuntimeError("Incomplete backward at the group boundary")
+            if self._main_hook_count != stop * len(self.routers) or not torch.all(self._main_hook_count_by_layer == stop):
+                raise RuntimeError("Missing Router alpha hooks at the group boundary")
+            if any(row != self._group_row_bounds[slot + 1] for row in self._cache_cursor_by_layer):
+                raise RuntimeError("Incomplete SP-local group capture")
+            expected_edges = self._group_row_bounds[slot + 1] * self.topk
+            if not torch.all(self._edge_count_by_layer == expected_edges):
+                raise RuntimeError("SP-local group edge ledger disagrees with the captured rows")
+            if self._invalid_flag.item() or self._route_mismatch_by_layer.any().item():
+                raise RuntimeError(f"Invalid group utility or F/R route mismatch: {self._first_route_metrics()}")
+            if self._group_pressure.refresh() < 0:
+                raise MemoryError("Group RAM headroom fell below the optimizer and safety reserves")
+            self._assert_parameters_unchanged(self._optimizer_generation)
+            scratch = tuple(x[first:stop].clone() if x is not None else None
+                            for x in (self._utility_sum, self._utility_sum_sq, self._utility_count))
+        except Exception as exc:
+            error = exc.with_traceback(None)
+        self._check_store_error(f"group {slot} before teacher", error)
+
+        started = time.perf_counter()
+        if mpu.get_tensor_model_parallel_world_size() > 1:
+            for tensor in scratch:
+                if tensor is not None:
+                    torch.distributed.all_reduce(tensor, group=mpu.get_tensor_model_parallel_group())
+        error = None
+        try:
+            for table, reduced in zip(self._group_teacher_tables, scratch):
+                if table is not None:
+                    table[first:stop].copy_(reduced)
+            sums, squares, counts = (t[first:stop] if t is not None else None for t in self._group_teacher_tables)
+            stats, normalized, total_active = self.group_teacher(first, stop, sums, squares, counts)
+            self._group_teacher_seconds += time.perf_counter() - started
+            begin, end = self._group_row_bounds[slot:slot + 2]
+            sample_rows = self._provenance["sample_row"][begin:end] - first
+            replay.close_group(stats, normalized, total_active, sample_rows)
+            if final:
+                if not replay.complete or any(n != self._cache_metrics["planned_valid_rows"] for n in replay.consumed_by_layer):
+                    raise RuntimeError("Incomplete per-layer replay at native finalize")
+                self._cache_consumed_by_layer = list(replay.consumed_by_layer)
+                replay.release_payloads()
+                self.group_teacher = None
+                self._cache_metrics["ram_hidden_bytes_at_seal"] = replay.metrics()["resident_hidden_bytes"]
+        except Exception as exc:
+            error = exc.with_traceback(None)
+        self._check_store_error(f"group {slot} replay", error)
+        self._group_close_seconds += time.perf_counter() - close_started
 
     def _assert_native_finalize(self):
         if self._native_finalize_count != 1 or not self._native_finalize_completed:
@@ -824,32 +925,46 @@ class EUDERPOObserver:
         optimizer_generation: int,
         optimizer=None,
     ):
-        ids = self._ids(sample_ids, sample_ids.numel())
-        if len(set(ids)) != len(ids):
-            raise RuntimeError("duplicate EU-DERPO main sample id")
+        from megatron.core import parallel_state as mpu
+
+        device = self.routers[0].weight.device
+        grouped = self.utility_execution_mode == "group_bounded"
+        error = None
+        try:
+            ids = self._ids(sample_ids, sample_ids.numel())
+            groups = self._ids(prompt_groups, sample_ids.numel())
+            if len(set(ids)) != len(ids):
+                raise RuntimeError("duplicate EU-DERPO main sample id")
+            if getattr(self.tf_config, "hidden_size", self.hidden_size) != self.hidden_size:
+                raise RuntimeError("EU-DERPO Router hidden-size contract changed")
+            if self.hidden_size == 2048 and self.routers[0].weight.dtype != torch.bfloat16:
+                raise RuntimeError("EU-DERPO V1.2.1 production Router must remain BF16")
+            if grouped:
+                if (len(ids) != 128 or len(set(groups)) != 16
+                        or any(len(set(groups[i:i + 8])) != 1 for i in range(0, 128, 8))):
+                    raise ValueError("group_bounded requires 16 contiguous groups of 8 on each dense-DP replica")
+                if self.cache_backend != "cpu_pageable" or self.cache_root or self.cache_attempt_id:
+                    raise ValueError("group_bounded requires the RAM-only backend")
+                if self.hidden_size == 2048 and any(r.weight.device != device or device.type != "cuda"
+                                                    or r.weight.dtype != torch.bfloat16 for r in self.routers):
+                    raise RuntimeError("Actor Router weights must already be BF16 and GPU resident")
+            plan = _plan_local_response_rows(
+                attention_mask, response_mask, sample_ids, response_length,
+                mpu.get_tensor_model_parallel_world_size(), mpu.get_tensor_model_parallel_rank(),
+            )
+        except Exception as exc:
+            if not grouped:
+                raise
+            error = exc.with_traceback(None)
+        if grouped:
+            self._check_store_error("group plan", error)
         self.route_cache.clear()
         self._ordered_route_cache.clear()
         self._route_metadata_cache.clear()
         self.current_logprob_cache.clear()
         self.mode = "main"
         self._sample_row = {sample_id: row for row, sample_id in enumerate(ids)}
-        groups = self._ids(prompt_groups, sample_ids.numel())
         self._prompt_group_by_sample = dict(zip(ids, groups))
-        device = self.routers[0].weight.device
-        from megatron.core import parallel_state as mpu
-
-        if getattr(self.tf_config, "hidden_size", self.hidden_size) != self.hidden_size:
-            raise RuntimeError("EU-DERPO Router hidden-size contract changed")
-        if self.hidden_size == 2048 and self.routers[0].weight.dtype != torch.bfloat16:
-            raise RuntimeError("EU-DERPO V1.2.1 production Router must remain BF16")
-        plan = _plan_local_response_rows(
-            attention_mask,
-            response_mask,
-            sample_ids,
-            response_length,
-            mpu.get_tensor_model_parallel_world_size(),
-            mpu.get_tensor_model_parallel_rank(),
-        )
         byte_plan = _cache_byte_plan(plan["rows"], len(self.routers), self.hidden_size, self.topk)
         streaming = self.utility_execution_mode == "streaming_diagnostic"
         if streaming:
@@ -858,6 +973,27 @@ class EUDERPOObserver:
         hybrid = self.cache_backend == "ram_nfs_hybrid"
         file_mode = not streaming and (hybrid or self.cache_backend == "nfs_direct")
         budget_metrics = {}
+        if grouped:
+            from verl.utils.debug.eu_group_replay import GroupReplayPlan, GroupRouterReplay
+
+            if torch.distributed.is_initialized() and mpu.get_tensor_model_parallel_world_size() > 1:
+                local_ids = torch.tensor([ids, groups], dtype=torch.int64, device=device)
+                peers = [torch.empty_like(local_ids) for _ in range(mpu.get_tensor_model_parallel_world_size())]
+                torch.distributed.all_gather(peers, local_ids, group=mpu.get_tensor_model_parallel_group())
+                mismatch = any(not torch.equal(peer, local_ids) for peer in peers)
+                self._check_store_error("TP sample alignment", ValueError("TP IDs differ") if mismatch else None)
+            bounds = [0] + [plan["spans"][sample][1] for sample in ids[7::8]]
+            replay_plan = GroupReplayPlan.build(
+                [b - a for a, b in zip(bounds, bounds[1:])], len(self.routers), self.hidden_size,
+                self.topk, self.staging_mib, self.utility_async_prefetch,
+            )
+            self._group_row_bounds = bounds
+            self._group_forward_count = 0
+            self._group_teacher_seconds = self._group_close_seconds = 0.0
+            self._group_weight_storage = tuple(router.weight.data_ptr() for router in self.routers)
+            # Admission charges arena/tail hidden as payload once. Metadata, support,
+            # coefficients and both pinned slots are part of the non-payload reserve.
+            resident = byte_plan["metadata"] + replay_plan.nonpayload_bytes
         if file_mode:
             from verl.utils.debug.eu_hidden_store import DirectHiddenStore, WRITE_BYTES
 
@@ -905,12 +1041,28 @@ class EUDERPOObserver:
             except Exception as exc:
                 error = exc
             self._check_store_error("open", error)
+        elif grouped:
+            quota, pressure, budget_metrics = self._hybrid_budget(
+                replay_plan.payload_bytes, resident, len(ids), response_length, optimizer
+            )
+            error = None
+            try:
+                if (quota < replay_plan.payload_bytes or not budget_metrics["owner_hidden_initial_accounting_valid"]
+                        or budget_metrics["node_hidden_effective_headroom_bytes"] <= 0):
+                    raise MemoryError(f"Group RAM admission requires {replay_plan.payload_bytes} bytes, got {quota}")
+                self._group_replay = GroupRouterReplay(
+                    replay_plan, self.routers, self.lambda_u, len(ids), normalized_sigmoid=self.combine_scale is not None
+                )
+                self._group_pressure = pressure
+            except Exception as exc:
+                error = exc
+            self._check_store_error("group RAM allocation", error)
         elif not streaming:
             self._hidden_cache = [
                 torch.empty((plan["rows"], self.hidden_size), dtype=torch.bfloat16)
                 for _ in self.routers
             ]
-        self._support_cache = None if streaming else [
+        self._support_cache = None if streaming or grouped else [
             torch.empty((plan["rows"], self.topk), dtype=torch.uint8)
             for _ in self.routers
         ]
@@ -968,6 +1120,14 @@ class EUDERPOObserver:
         self._utility_sum_sq = torch.zeros_like(self._utility_sum) if self.diagnostics else None
         self._utility_count = torch.zeros_like(self._utility_sum)
         self._sum_log_q = torch.zeros_like(self._utility_sum) if streaming else None
+        if grouped:
+            self._group_teacher_tables = tuple(
+                torch.empty(t.shape, dtype=t.dtype, device="cpu") if t is not None else None
+                for t in (self._utility_sum, self._utility_sum_sq, self._utility_count)
+            )
+            self._cache_metrics["pageable_cache_peak_bytes"] = (
+                replay_plan.payload_bytes + resident - replay_plan.pinned_bytes
+            )
         self._pending_forward_logits.clear()
         self._main_hook_count = 0
         self._main_hook_count_by_layer = torch.zeros(len(self.routers), dtype=torch.int64, device=device)
@@ -1001,6 +1161,10 @@ class EUDERPOObserver:
         ids = self._ids(sample_ids, input_ids.shape[0])
         if len(ids) != 1:
             raise RuntimeError("EU-DERPO V1.2.1 frozen cache planner requires microbatch=1")
+        if self.utility_execution_mode == "group_bounded":
+            if self._sample_row[ids[0]] != self._group_forward_count:
+                raise RuntimeError("Main schedule changed the planned group sample order")
+            self._group_forward_count += 1
         rows = torch.tensor([self._sample_row[sample_id] for sample_id in ids], dtype=torch.int64)[:, None]
         rows = rows.expand(-1, response_length)
         packed_rows = RouterShiftObserver._pack_sequence_parallel(rows[..., None], input_ids, attention_mask, response_length).squeeze(-1)
@@ -1132,11 +1296,9 @@ class EUDERPOObserver:
                 raise RuntimeError("EU-DERPO actual-F support IDs are invalid or duplicated")
             if self.utility_execution_mode == "streaming_diagnostic":
                 with torch.no_grad():
-                    if self.combine_scale is None:
-                        logits = self._pending_forward_logits.pop(index).reshape(-1, self.num_experts)
-                        log_q = logits[valid].gather(-1, selected_support).float().log_softmax(-1)
-                    else:
-                        log_q = self._moonlight_alpha(output[0], actual_set)[valid].log()
+                    logits = self._pending_forward_logits.pop(index).reshape(-1, self.num_experts)
+                    selected = logits[valid].gather(-1, selected_support).float()
+                    log_q = _selected_log_q(selected, self.combine_scale is not None)
                     self._invalid_flag.bitwise_or_((~torch.isfinite(log_q).all()).to(torch.int32))
                     selected_rows = rows[valid, None].expand_as(selected_support)
                     self._sum_log_q.index_put_(
@@ -1144,6 +1306,12 @@ class EUDERPOObserver:
                          selected_support.reshape(-1)),
                         log_q.reshape(-1), accumulate=True,
                     )
+            elif self.utility_execution_mode == "group_bounded":
+                if self._capture_io_error is None:
+                    try:
+                        self._group_replay.capture(index, start, end, flat_hidden[valid], selected_support)
+                    except Exception as exc:
+                        self._capture_io_error = exc.with_traceback(None)
             elif self._file_store is None:
                 selected_hidden = flat_hidden[valid]
                 copy_started = time.perf_counter()
@@ -1289,6 +1457,8 @@ class EUDERPOObserver:
     @torch.no_grad()
     def finish_main_batch(self):
         self._assert_native_finalize()
+        if self._group_replay is not None:
+            self._d2h_seconds = self._group_replay.metrics()["d2h_capture_seconds"]
         if self._file_store is not None:
             error = self._capture_io_error
             if error is None:
@@ -1372,13 +1542,15 @@ class EUDERPOObserver:
         expected_edges = self._utility_count.sum((0, 2)).long()
         validate_recompute_edge_counts(self._edge_count_by_layer, expected_edges)
 
-        if mpu.get_tensor_model_parallel_world_size() > 1:
+        grouped = self.utility_execution_mode == "group_bounded"
+        if not grouped and mpu.get_tensor_model_parallel_world_size() > 1:
             torch.distributed.all_reduce(self._utility_sum, group=mpu.get_tensor_model_parallel_group())
             if self._utility_sum_sq is not None:
                 torch.distributed.all_reduce(self._utility_sum_sq, group=mpu.get_tensor_model_parallel_group())
             torch.distributed.all_reduce(self._utility_count, group=mpu.get_tensor_model_parallel_group())
-        if self._alpha_summary:
-            alpha = torch.cat(self._alpha_summary, dim=0)
+        if self._alpha_summary or (grouped and self.diagnostics):
+            alpha = (torch.cat(self._alpha_summary, dim=0) if self._alpha_summary else
+                     self._utility_sum.new_empty((0, self.topk)))
             if mpu.get_tensor_model_parallel_world_size() > 1:
                 torch.distributed.all_reduce(
                     self._alpha_min, op=torch.distributed.ReduceOp.MIN, group=mpu.get_tensor_model_parallel_group()
@@ -1389,14 +1561,17 @@ class EUDERPOObserver:
                     self._alpha_min, op=torch.distributed.ReduceOp.MIN, group=mpu.get_pipeline_model_parallel_group()
                 )
                 alpha = self._gather_variable(alpha, mpu.get_pipeline_model_parallel_group())
-            metrics.update({
-                "alpha_min": self._alpha_min.item(),
-                "alpha_p1": torch.quantile(alpha, 0.01).item(),
-                "alpha_p5": torch.quantile(alpha, 0.05).item(),
-                "alpha_median": torch.quantile(alpha, 0.5).item(),
-                "router_entropy_sampled": (-(alpha * alpha.log()).sum(-1)).mean().item(),
-            })
+            if alpha.numel():
+                metrics.update({
+                    "alpha_min": self._alpha_min.item(),
+                    "alpha_p1": torch.quantile(alpha, 0.01).item(),
+                    "alpha_p5": torch.quantile(alpha, 0.05).item(),
+                    "alpha_median": torch.quantile(alpha, 0.5).item(),
+                    "router_entropy_sampled": (-(alpha * alpha.log()).sum(-1)).mean().item(),
+                })
         self.mode = None
+        if grouped:
+            return (*self._group_teacher_tables, metrics)
         utility_sum_sq = self._utility_sum_sq.cpu() if self._utility_sum_sq is not None else None
         return self._utility_sum.cpu(), utility_sum_sq, self._utility_count.cpu(), metrics
 
@@ -1435,6 +1610,9 @@ class EUDERPOObserver:
     def _assert_parameters_unchanged(self, optimizer_generation):
         if int(optimizer_generation) != self._optimizer_generation:
             raise RuntimeError("EU-DERPO optimizer generation changed between F and Step E")
+        if (self.utility_execution_mode == "group_bounded"
+                and tuple(r.weight.data_ptr() for r in self.routers) != self._group_weight_storage):
+            raise RuntimeError("EU-DERPO Router storage changed during group replay")
         for router, snapshot in zip(self.routers, self._parameter_snapshot):
             current = dict(self._router_parameters(router))
             for name, parameter, identity, version in snapshot:
@@ -1466,6 +1644,11 @@ class EUDERPOObserver:
             raise RuntimeError("EU-DERPO V1.2.1 Step E observed a forbidden full-A/routing call")
         if self._step_e_started:
             raise RuntimeError("EU-DERPO Router-only Step E was invoked more than once")
+        if self.utility_execution_mode == "group_bounded":
+            if (not torch.equal(sample_ids.detach().cpu().long(), self._sample_ids_by_row.detach().cpu().long())
+                    or self.lambda_u != float(lambda_u)):
+                raise RuntimeError("Group replay sample order or Utility weight changed")
+            return self._finish_group_step_e()
         if ((self._hidden_cache is None and self._file_store is None)
                 or self._support_cache is None or self._provenance is None):
             raise RuntimeError("EU-DERPO Router-only Step E is missing actual-F cache")
@@ -1597,31 +1780,77 @@ class EUDERPOObserver:
             self._support_cache[layer] = None
 
             for name, parameter in parameters:
-                auxiliary_grad = accumulators[name]
-                _reduce_router_auxiliary_grad(auxiliary_grad)
-                self._aux_reduce_count[layer] += 1
-                main_grad = getattr(parameter, "main_grad", None)
-                if main_grad is None or main_grad.shape != auxiliary_grad.shape:
-                    raise RuntimeError("EU-DERPO requires matching Megatron main_grad for Router Step E")
-                if not torch.isfinite(main_grad).all() or not torch.isfinite(auxiliary_grad).all():
-                    raise FloatingPointError("EU-DERPO main or reduced auxiliary Router grad is non-finite")
-                with torch.no_grad():
-                    before_native = main_grad.clone()
-                    before = before_native.float()
-                    native_router_grad_sq += before.square().sum().item()
-                    utility_router_grad_sq += auxiliary_grad.square().sum().item()
-                    router_grad_dot += (before * auxiliary_grad).sum().item()
-                    auxiliary_native = auxiliary_grad.to(main_grad.dtype)
-                    expected_after = before_native + auxiliary_native
-                    main_grad.add_(auxiliary_native)
-                    if not torch.isfinite(main_grad).all():
-                        raise FloatingPointError("EU-DERPO combined Router main_grad is non-finite")
-                    delta = main_grad.float() - before
-                    expected_delta = expected_after.float() - before
-                    if not torch.equal(delta, expected_delta):
-                        raise RuntimeError("EU-DERPO main_grad delta differs from one auxiliary add")
-                self._main_grad_add_count[layer] += 1
+                native, auxiliary, dot = self._merge_router_gradient(layer, parameter, accumulators[name])
+                native_router_grad_sq += native
+                utility_router_grad_sq += auxiliary
+                router_grad_dot += dot
 
+        return self._complete_step_e(rows, objective_total, native_router_grad_sq,
+                                     utility_router_grad_sq, router_grad_dot) | {
+            "pinned_peak_bytes": pinned_bytes,
+            "step_e_max_chunk_rows": min(rows, chunk_rows),
+            "step_e_live_tensor_bytes_lower_bound": max_gpu_chunk_bytes,
+            "step_e_gpu_memory_allocated_delta_bytes": max(0, gpu_memory_peak - gpu_memory_before),
+            "h2d_replay_seconds": self._h2d_seconds,
+            "router_only_step_e_seconds": time.perf_counter() - replay_started,
+            "step_e_compute_seconds": compute_seconds,
+        }
+
+    def _merge_router_gradient(self, layer, parameter, auxiliary_grad):
+        _reduce_router_auxiliary_grad(auxiliary_grad)
+        self._aux_reduce_count[layer] += 1
+        main_grad = getattr(parameter, "main_grad", None)
+        if main_grad is None or main_grad.shape != auxiliary_grad.shape:
+            raise RuntimeError("EU-DERPO requires matching Megatron main_grad for Router Step E")
+        if not torch.isfinite(main_grad).all() or not torch.isfinite(auxiliary_grad).all():
+            raise FloatingPointError("EU-DERPO main or reduced auxiliary Router grad is non-finite")
+        with torch.no_grad():
+            before_native = main_grad.clone()
+            before = before_native.float()
+            native_sq = before.square().sum().item()
+            utility_sq = auxiliary_grad.square().sum().item()
+            dot = (before * auxiliary_grad).sum().item()
+            auxiliary_native = auxiliary_grad.to(main_grad.dtype)
+            expected_after = before_native + auxiliary_native
+            main_grad.add_(auxiliary_native)
+            if not torch.isfinite(main_grad).all():
+                raise FloatingPointError("EU-DERPO combined Router main_grad is non-finite")
+            delta = main_grad.float() - before
+            expected_delta = expected_after.float() - before
+            if not torch.equal(delta, expected_delta):
+                raise RuntimeError("EU-DERPO main_grad delta differs from one auxiliary add")
+        self._main_grad_add_count[layer] += 1
+        return native_sq, utility_sq, dot
+
+    def _finish_group_step_e(self):
+        replay = self._group_replay
+        if not replay.complete or not replay.payloads_released:
+            raise RuntimeError("Group replay incomplete at auxiliary gradient merge")
+        self._step_e_started = True
+        telemetry = replay.metrics()
+        objective = replay.objective()
+        native_sq = utility_sq = dot = 0.0
+        started = time.perf_counter()
+        for layer, router in enumerate(self.routers):
+            native, auxiliary, product = self._merge_router_gradient(layer, router.weight, replay.accumulators[layer])
+            native_sq += native
+            utility_sq += auxiliary
+            dot += product
+        elapsed = time.perf_counter() - started
+        rows = self._cache_metrics["planned_valid_rows"]
+        return self._complete_step_e(rows, objective, native_sq, utility_sq, dot) | telemetry | {
+            "final_aux_merge_seconds": elapsed,
+            "group_teacher_seconds": self._group_teacher_seconds,
+            "group_close_seconds": self._group_close_seconds,
+            "pinned_peak_bytes": telemetry["pinned_staging_bytes"],
+            "step_e_max_chunk_rows": min(rows, replay.plan.chunk_rows),
+            "step_e_live_tensor_bytes_lower_bound": telemetry["gpu_staging_bytes"] + telemetry["max_gpu_chunk_bytes"],
+            "h2d_replay_seconds": telemetry["h2d_copy_seconds"],
+            "router_only_step_e_seconds": telemetry["group_aux_replay_seconds"] + elapsed,
+            "step_e_compute_seconds": telemetry["router_vjp_seconds"],
+        }
+
+    def _complete_step_e(self, rows, objective_total, native_router_grad_sq, utility_router_grad_sq, router_grad_dot):
         if self._native_finalize_count != 1:
             raise RuntimeError("EU-DERPO native finalize count changed during Step E")
         if any(value != rows for value in self._cache_consumed_by_layer):
@@ -1653,13 +1882,6 @@ class EUDERPOObserver:
             "all_cache_layers_consumed": float(all(value == rows for value in self._cache_consumed_by_layer)),
             "utility_edges_consumed": rows * len(self.routers) * self.topk,
             "orphan_cache_count": 0,
-            "pinned_peak_bytes": pinned_bytes,
-            "step_e_max_chunk_rows": min(rows, chunk_rows),
-            "step_e_live_tensor_bytes_lower_bound": max_gpu_chunk_bytes,
-            "step_e_gpu_memory_allocated_delta_bytes": max(0, gpu_memory_peak - gpu_memory_before),
-            "h2d_replay_seconds": self._h2d_seconds,
-            "router_only_step_e_seconds": time.perf_counter() - replay_started,
-            "step_e_compute_seconds": compute_seconds,
         }
 
     @torch.no_grad()
@@ -1721,6 +1943,10 @@ class EUDERPOObserver:
             "utility_edges_consumed": rows * len(self.routers) * self.topk,
             "orphan_cache_count": 0,
             "pinned_peak_bytes": 0,
+            "gpu_staging_bytes": 0,
+            "hidden_logical_capture_bytes": 0,
+            "hidden_d2h_bytes": 0,
+            "hidden_h2d_bytes": 0,
             "step_e_max_chunk_rows": 0,
             "step_e_live_tensor_bytes_lower_bound": 0,
             "step_e_gpu_memory_allocated_delta_bytes": 0,
@@ -1742,6 +1968,17 @@ class EUDERPOObserver:
             "spill_read_bytes": store.spill_read_bytes if store is not None else 0,
             "auxiliary_gradient_add_count": sum(self._main_grad_add_count),
         }
+        grouped = self.utility_execution_mode == "group_bounded"
+        if grouped:
+            if logical != replay["hidden_logical_capture_bytes"]:
+                raise RuntimeError("Group hidden capture does not match the SP plan")
+            local["owner_high_water_bytes"] = replay["resident_hidden_high_water_bytes"]
+            local["ram_hidden_bytes_after_step_e"] = replay["resident_hidden_bytes"]
+            local.update({k: replay[k] for k in (
+                "group_arena_allocated_bytes", "tail_allocated_bytes", "tail_peak_bytes",
+                "d2h_capture_bytes", "h2d_replay_bytes", "pinned_staging_bytes", "gpu_staging_bytes",
+                "auxiliary_accumulator_bytes",
+            )})
         if store is not None:
             pressure = getattr(store, "_pressure", None)
             pressure_metrics = {
@@ -1774,6 +2011,12 @@ class EUDERPOObserver:
             "pressure_reclaim_seconds": getattr(store, "pressure_reclaim_seconds", 0.),
         }
         device = self.routers[0].weight.device
+        if grouped:
+            times.update({k: replay[k] for k in (
+                "h2d_copy_seconds", "cpu_pack_seconds", "host_slot_reuse_wait_seconds",
+                "gpu_slot_reuse_wait_seconds", "copy_ready_wait_seconds", "router_vjp_seconds",
+                "group_aux_replay_seconds", "group_teacher_seconds", "group_close_seconds", "final_aux_merge_seconds",
+            )})
         totals = torch.tensor([*local.values(), *times.values()], dtype=torch.float64, device=device)
         maxima = totals.clone()
         if torch.distributed.is_initialized():
@@ -1791,6 +2034,10 @@ class EUDERPOObserver:
             hidden_nas_read_bytes=result["hidden_node_spill_read_bytes"],
             auxiliary_gradient_add_count=result["hidden_node_auxiliary_gradient_add_count"],
         )
+        if grouped:
+            result.update(group_slots_completed=replay["group_slots_completed"],
+                          max_active_groups=replay["max_active_groups"],
+                          utility_async_prefetch=float(self.utility_async_prefetch))
         return result
 
     def validate_before_optimizer_step(self, optimizer_generation):
@@ -1807,9 +2054,15 @@ class EUDERPOObserver:
         from verl.utils.memory_utils import post_step_e_host_reclaim
 
         streaming = self.utility_execution_mode == "streaming_diagnostic"
-        if not self._step_e_complete or (not streaming and not self._file_store.closed):
+        grouped = self.utility_execution_mode == "group_bounded"
+        if grouped and (self._group_replay is None or not self._group_replay.payloads_released):
+            raise RuntimeError("Cannot reclaim unconsumed group RAM")
+        ram_only = streaming or grouped
+        if not self._step_e_complete or (not ram_only and not self._file_store.closed):
             raise RuntimeError("Cannot release a HiddenStore before replay completes")
-        ownership = {} if streaming else self._file_store.ram_storage_snapshot()
+        ownership = {} if ram_only else self._file_store.ram_storage_snapshot()
+        if grouped:
+            ownership["group_resident_hidden_bytes"] = self._group_replay.metrics()["resident_hidden_bytes"]
         ownership.update({k: v for k, v in self._cache_metrics.items() if k.startswith("hidden_at_seal_")})
         self._file_store = None
         self._discard_replay_inputs()
@@ -1817,6 +2070,12 @@ class EUDERPOObserver:
                                         ray_limit=_raylet_linux_memory_limit())
 
     def _discard_replay_inputs(self):
+        self.group_teacher = None
+        self._group_teacher_tables = None
+        self._group_pressure = None
+        if self._group_replay is not None:
+            self._group_replay.clear()
+            self._group_replay = None
         self._hidden_cache = None
         self._support_cache = None
         self._provenance = None
@@ -2162,7 +2421,7 @@ class EUDERPOObserver:
         for router in self.routers:
             original = getattr(router, "_verl_eu_derpo_original_gating", None)
             if original is not None:
-                if self.utility_execution_mode == "streaming_diagnostic" and self.combine_scale is None:
+                if self.utility_execution_mode == "streaming_diagnostic":
                     router.gating = original
                 del router._verl_eu_derpo_original_gating
             original = getattr(router, "_verl_eu_derpo_original_routing", None)

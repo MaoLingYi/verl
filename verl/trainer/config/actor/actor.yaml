@@ -292,6 +292,7 @@ eu_derpo:
   offload_optimizer_copy_params_for_rollout: false
   route_attribution: false
   utility_execution_mode: legacy
+  utility_async_prefetch: false
   step_e_implementation: actual_f_router_only
   hidden_source: actual_f
   support_source: actual_f
@@ -332,6 +333,7 @@ eu_derpo:
 
   mctr:
     _target_: verl.workers.config.MCTRConfig
+    mode: adaptive
     enabled: false
     beta: null
     delta_min: null

@@ -1419,7 +1419,9 @@ class ActorRolloutRefWorker(MegatronWorker, DistProfilerExtension):
     def _offload_actor_model_for_rollout(self, models):
         eu = self.config.actor.eu_derpo
         offload_megatron_model_to_cpu(
-            models, reuse_pinned_backing=eu.enabled and eu.version == "1.8.3" and eu.cache_backend == "ram_nfs_hybrid"
+            models, reuse_pinned_backing=eu.enabled and eu.version == "1.8.3" and (
+                eu.cache_backend == "ram_nfs_hybrid" or eu.utility_execution_mode == "group_bounded"
+            )
         )
 
     def _finish_actor_update_residency(self, defer_phase_offload, eu_enabled, preserve_hdo=False):

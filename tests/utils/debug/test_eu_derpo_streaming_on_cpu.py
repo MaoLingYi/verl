@@ -395,6 +395,9 @@ def test_actual_config_acceptance_and_rejection_without_hydra_dependency():
             **extra,
         )
 
+    for lam in (.1, .2, .4):
+        assert build(mode="group_bounded", coefficient=lam, utility_async_prefetch=True,
+                     cache_ram_node_bytes=192 * 1024**3).routing_utility.lambda_u == lam
     assert build(cache_backend="ram_nfs_hybrid").cache_root is None
     assert build(mode="legacy", coefficient=.1).routing_utility.lambda_u == .1
     for coefficient in (.1, -1., float("nan"), float("inf")):
@@ -408,8 +411,7 @@ def test_actual_config_acceptance_and_rejection_without_hydra_dependency():
         build(mode="legacy", cache_backend="ram_nfs_hybrid")
 
 
-def test_moonlight_native_router_recompute_streaming(harness):
-    h = harness
+def configure_moonlight(h, mode):
     h.observer.close()
     scale = 2.446
 
@@ -448,10 +450,15 @@ def test_moonlight_native_router_recompute_streaming(harness):
     cfg.moe_router_topk_scaling_factor = scale
     h.observer = h.observer_class(
         [h.model], cfg, diagnostics=True, moonlight=True,
-        utility_execution_mode="streaming_diagnostic",
+        utility_execution_mode=mode, lambda_u=.2 if mode == "group_bounded" else 0,
     )
     assert h.observer.layer_indices == tuple(range(1, 27))
     assert h.model.routers[0].expert_bias.dtype == torch.float32
+
+
+def test_moonlight_native_router_recompute_streaming(harness):
+    h = harness
+    configure_moonlight(h, "streaming_diagnostic")
     backbone = torch.nn.Parameter(torch.tensor(1.0))
     optimizer = torch.optim.SGD([*h.model.parameters(), backbone], lr=0.02)
     result = _run_update(h, "streaming_diagnostic", torch.float32, 0, backbone, optimizer)

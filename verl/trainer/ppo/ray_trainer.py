@@ -1004,6 +1004,9 @@ class RayPPOTrainer:
             and self.config.actor_rollout_ref.actor.eu_derpo.version in {"1.7", "1.8", "1.8.2", "1.8.3"}
         ):
             dataloader_state_dict["eu_derpo_raw_data_epoch"] = self.raw_data_epoch
+            tag = self.config.trainer.get("experiment_name", "")
+            if tag.startswith("moon_eu183_"):
+                dataloader_state_dict["moonlight_eu_recipe"] = tag
         torch.save(dataloader_state_dict, dataloader_local_path)
 
         # latest checkpointed iteration tracker (for atomic usage)
@@ -1093,6 +1096,10 @@ class RayPPOTrainer:
         )
         if os.path.exists(dataloader_local_path):
             dataloader_state_dict = torch.load(dataloader_local_path, weights_only=False)
+            saved_tag = dataloader_state_dict.pop("moonlight_eu_recipe", None)
+            tag = self.config.trainer.get("experiment_name", "")
+            if (saved_tag is not None or tag.startswith("moon_eu183_")) and saved_tag != tag:
+                raise ValueError("Moonlight checkpoint and requested EU recipe differ")
             if (
                 self.config.actor_rollout_ref.actor.eu_derpo.enabled
                 and self.config.actor_rollout_ref.actor.eu_derpo.version in {"1.7", "1.8", "1.8.2", "1.8.3"}
@@ -1803,6 +1810,16 @@ class RayPPOTrainer:
                             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
                             config=self.config.algorithm,
                         )
+
+                    if no_old_recompute and not dynamic_sampling and actor_config.eu_derpo.version == "1.8.3":
+                        from verl.trainer.ppo.eu_derpo import unfiltered_batch_metrics
+
+                        diagnostics = unfiltered_batch_metrics(
+                            batch.batch["eu_derpo_prompt_group"], batch.batch["response_mask"],
+                            batch.batch["advantages"], reward_tensor, reward_extra_infos_dict["acc"],
+                            self.config.actor_rollout_ref.rollout.n,
+                        )
+                        metrics.update({f"unfiltered/{name}": value for name, value in diagnostics.items()})
 
                     # update critic
                     if self.use_critic:
